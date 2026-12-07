@@ -1,0 +1,26 @@
+# Bilingual-pair consistency record for protocol-host.md.
+# Keyed by heading POSITION (1-based ordinals), because a translated
+# heading does not share a slug. The trailing comment names the English
+# section, for a reader. Re-record with:
+#   python3 scripts/verify-pairing.py --write
+/1:  # Protocol host
+  en: 82ee28d8f84c49e0
+  zh: f8ebf5e0e02e6cab
+/2/2:  # Protocol host › Scope
+  en: 400a96396293d8f5
+  zh: 7699431d34d17c5d
+/3/3:  # Protocol host › Two planes
+  en: 7a62604cbaeaea5e
+  zh: 5abf0832bfd3bf17
+/4/4:  # Protocol host › The operations
+  en: 199ec47a4aba5ffd
+  zh: 437fd3de7c7fbf3f
+/5/5:  # Protocol host › The adapter contract
+  en: ad000fd45999cc2f
+  zh: 88fe808a4fb131a6
+/6/6:  # Protocol host › What this component does not do
+  en: ebe8eba7f6d3e58f
+  zh: 40377e8a79f76a6d
+/7/7:  # Protocol host › What this component guarantees
+  en: 13d7100adcd6b2f4
+  zh: 8ac95a7d26bd5cd8

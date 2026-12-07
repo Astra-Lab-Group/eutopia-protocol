@@ -1,0 +1,56 @@
+# ACP
+
+English | [中文](acp.zh.md)
+
+## Scope
+
+This document fixes `eutopia-protocol-acp`: how the Agent Client Protocol reaches a session, and
+what the adapter must supply for it to do so. It does not define the protocol's own messages —
+those are the specification's — and it does not decide who may connect, which is
+[Access](https://github.com/Astra-Lab-Group/eutopia-security).
+
+## What ACP asks for
+
+**ACP drives a session the way a client drives a program: it starts one, sends it work, and reads
+what comes back.**
+
+| ACP operation | Host operation |
+|:--|:--|
+| Session start | `ensure-session` with the client's own session key |
+| User turn | `prompt` |
+| Cancellation | `cancel` |
+| Session end | `close-session` |
+
+**The mapping is what makes an ACP session addressable across a reconnect.** A client that
+disconnects and returns resumes the same harness session rather than opening a second one,
+because its key is already mapped.
+
+## What the adapter supplies
+
+| Member | Value |
+|:--|:--|
+| `id` | `acp` |
+| `handshake` | The capabilities and instructions the protocol requires |
+| `on-prompt` | Resolves at the turn's terminal state, not at the first token |
+| `on-cancel` | Ends the turn; the record keeps what it had |
+
+**ACP is a control-plane protocol.** It does not receive the token stream; a client that wants
+tokens reads them from the session's own surface, which is where they belong.
+
+## What this adapter does not do
+
+| Not this adapter's | Whose |
+|:--|:--|
+| Carrying tokens and events | The session's surface |
+| Deciding who may connect | `eutopia-access` |
+| Deciding what a prompt means | The session |
+| Starting a child agent | `eutopia-subagent` |
+
+## What this adapter guarantees
+
+| Guarantee | Consequence |
+|:--|:--|
+| A reconnect resumes the same session | One client, one session, however many connections |
+| A turn resolves at its terminal state | A result is a result, not a fragment of one |
+| Cancellation leaves the record | What happened before a cancel is not lost |
+| The adapter performs no protocol's work beyond translation | The host stays free of ACP |

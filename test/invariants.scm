@@ -1,0 +1,324 @@
+;;; The protocol contract, as executable assertions.
+;;;
+;;; Every test here is written from a clause of the documents in docs/reference/. The
+;;; implementation is expected to satisfy them; a failing test means the implementation
+;;; departs from the contract, not that the test is wrong.
+;;;
+;;; The suite is written before the implementation exists, which is the point: it states
+;;; what an implementation must do, in the terms the contract uses.
+;;;
+;;; Run: guix shell guile -- guile -L src test/invariants.scm
+;;; Exits non-zero if any assertion fails.
+
+(use-modules (srfi srfi-1)
+             (ice-9 format))
+
+;;; The modules under test. An implementation provides them.
+(use-modules (eutopia protocol-host)
+             (eutopia protocol-acp)
+             (eutopia protocol-a2a)
+             (eutopia acp-app))
+
+;;; ---------------------------------------------------------------------------
+;;; Harness
+;;; ---------------------------------------------------------------------------
+
+(define passed 0)
+(define failed 0)
+
+(define (check name thunk)
+  (let ((result (catch #t thunk (lambda (key . args) (cons 'error (cons key args))))))
+    (cond ((eq? result #t)
+           (set! passed (+ passed 1))
+           (format #t "ok   ~a~%" name))
+          (else
+           (set! failed (+ failed 1))
+           (format #t "FAIL ~a~%" name)
+           (unless (eq? result #f)
+             (format #t "     ~a~%" result))))))
+
+(define-syntax check-that
+  (syntax-rules ()
+    ((_ name expr) (check name (lambda () expr)))))
+
+;;; A host in a fresh state. Each test builds its own.
+
+(define (fresh-host)
+  (make-protocol-host #:backend (make-test-session-backend)))
+
+;;; ---------------------------------------------------------------------------
+;;; Invariant 1 — The host owns one durable mapping.
+;;;
+;;; protocol-host.md §The operations: "The host owns one durable mapping."
+;;; ---------------------------------------------------------------------------
+
+(check-that "the host maps an external key to an internal session"
+  (let* ((h (fresh-host))
+         (internal (ensure-session h 'acp "client-key"))
+         (row (host-mapping h 'acp "client-key")))
+    (and (session-id? internal)
+         (equal? (mapping-internal row) internal))))
+
+;;; ---------------------------------------------------------------------------
+;;; Invariant 2 — The mapping lives outside the upstream schema.
+;;;
+;;; protocol-host.md §The operations: "The mapping lives outside the upstream session
+;;; schema. A restart restores it without touching an upstream format."
+;;; ---------------------------------------------------------------------------
+
+(check-that "the mapping survives a restart without an upstream format"
+  (let* ((h (fresh-host))
+         (_ (ensure-session h 'acp "client-key"))
+         (after (host-restart h)))
+    (equal? (mapping-internal (host-mapping after 'acp "client-key"))
+            (mapping-internal (host-mapping h 'acp "client-key")))))
+
+;;; ---------------------------------------------------------------------------
+;;; Invariant 3 — Control and data travel different paths.
+;;;
+;;; protocol-host.md §Two planes: "The split is the point."
+;;; ---------------------------------------------------------------------------
+
+(check-that "a control call carries no token stream"
+  (let* ((h (fresh-host))
+         (session (ensure-session h 'acp "client-key"))
+         (result (prompt h session "hello")))
+    (and (turn-result? result)
+         (not (token-stream? result)))))
+
+;;; ---------------------------------------------------------------------------
+;;; Invariant 4 — A UI client is not an adapter.
+;;;
+;;; protocol-host.md §Two planes: "A UI client attaches to the control plane directly;
+;;; it is not an adapter."
+;;; ---------------------------------------------------------------------------
+
+(check-that "a UI client reaches the host without registering an adapter"
+  (let* ((h (fresh-host))
+         (ui (register-ui-client! h)))
+    (and (ui-client? ui)
+         (not (adapter? ui))
+         (null? (host-adapters h)))))
+
+;;; ---------------------------------------------------------------------------
+;;; Invariant 5 — ensure-session resumes or creates.
+;;;
+;;; protocol-host.md §The operations: "Resumes when the key is mapped, creates
+;;; otherwise."
+;;; ---------------------------------------------------------------------------
+
+(check-that "ensure-session resumes a mapped key and creates an unmapped one"
+  (let* ((h (fresh-host))
+         (first (ensure-session h 'acp "client-key"))
+         (again (ensure-session h 'acp "client-key"))
+         (other (ensure-session h 'acp "other-key")))
+    (and (equal? first again)
+         (not (equal? first other)))))
+
+;;; ---------------------------------------------------------------------------
+;;; Invariant 6 — A resume supplies the default model.
+;;;
+;;; protocol-host.md §The operations: "A resume does not inherit a model… the host
+;;; supplies the composition's default."
+;;; ---------------------------------------------------------------------------
+
+(check-that "a resume carries a model selection"
+  (let* ((h (fresh-host))
+         (_ (ensure-session h 'acp "client-key"))
+         (resumed (ensure-session h 'acp "client-key"))
+         (selection (session-model-selection resumed)))
+    (and (model-selection? selection)
+         (not (model-selection-provider selection)))))
+
+;;; ---------------------------------------------------------------------------
+;;; Invariant 7 — Deletion is idempotent.
+;;;
+;;; protocol-host.md §The operations: "Idempotent on an unknown key."
+;;; ---------------------------------------------------------------------------
+
+(check-that "deleting an unknown key succeeds twice"
+  (let ((h (fresh-host)))
+    (and (delete-session h 'acp "never-existed")
+         (delete-session h 'acp "never-existed"))))
+
+;;; ---------------------------------------------------------------------------
+;;; Invariant 8 — cancel is a separate path from prompt.
+;;;
+;;; protocol-host.md §The operations: "A separate path from `prompt`."
+;;; ---------------------------------------------------------------------------
+
+(check-that "cancelling does not go through prompt"
+  (let* ((h (fresh-host))
+         (session (ensure-session h 'acp "client-key"))
+         (calls '()))
+    (set-prompt-hook! h (lambda (s content) (set! calls (cons 'prompt calls)) 'ok))
+    (cancel h session)
+    (not (memq 'prompt calls))))
+
+;;; ---------------------------------------------------------------------------
+;;; Invariant 9 — An adapter is selected by name.
+;;;
+;;; protocol-host.md §The adapter contract: "An adapter registers under a name and is
+;;; selected by it."
+;;; ---------------------------------------------------------------------------
+
+(check-that "two adapters are mounted at once and selected by name"
+  (let* ((h (fresh-host))
+         (a (register-adapter! h (make-adapter 'acp)))
+         (b (register-adapter! h (make-adapter 'a2a))))
+    (and (= 2 (length (host-adapters h)))
+         (eq? (adapter-id (find-adapter h 'acp)) 'acp)
+         (eq? (adapter-id (find-adapter h 'a2a)) 'a2a))))
+
+;;; ---------------------------------------------------------------------------
+;;; Invariant 10 — The host performs no protocol's work.
+;;;
+;;; protocol-host.md §The adapter contract: "It knows a mapping, an operation and a
+;;; result; what a byte on the wire means is the adapter's to say."
+;;; ---------------------------------------------------------------------------
+
+(check-that "the host holds no wire-format state"
+  (let ((h (fresh-host)))
+    (null? (host-protocol-state h))))
+
+;;; ---------------------------------------------------------------------------
+;;; Invariant 11 — ACP operations map onto host operations.
+;;;
+;;; acp.md §What ACP asks for: the table of ACP operation to host operation.
+;;; ---------------------------------------------------------------------------
+
+(check-that "an ACP session start becomes an ensure-session"
+  (let* ((h (fresh-host))
+         (adapter (make-acp-adapter h))
+         (session (acp-on-session-start adapter "client-key")))
+    (session-id? session)))
+
+;;; ---------------------------------------------------------------------------
+;;; Invariant 12 — A reconnect resumes the same session.
+;;;
+;;; acp.md §What ACP asks for: "A client that disconnects and returns resumes the same
+;;; harness session rather than opening a second one."
+;;; ---------------------------------------------------------------------------
+
+(check-that "an ACP reconnect resumes the same session"
+  (let* ((h (fresh-host))
+         (adapter (make-acp-adapter h))
+         (first (acp-on-session-start adapter "client-key"))
+         (again (acp-on-session-start adapter "client-key")))
+    (equal? first again)))
+
+;;; ---------------------------------------------------------------------------
+;;; Invariant 13 — ACP does not receive the token stream.
+;;;
+;;; acp.md §What the adapter supplies: "It does not receive the token stream; a client
+;;; that wants tokens reads them from the session's own surface."
+;;; ---------------------------------------------------------------------------
+
+(check-that "an ACP turn result carries no token stream"
+  (let* ((h (fresh-host))
+         (adapter (make-acp-adapter h))
+         (session (acp-on-session-start adapter "client-key"))
+         (result (acp-on-prompt adapter session "hello")))
+    (not (token-stream? result))))
+
+;;; ---------------------------------------------------------------------------
+;;; Invariant 14 — A turn resolves at its terminal state.
+;;;
+;;; acp.md §What the adapter supplies: "Resolves at the turn's terminal state, not at
+;;; the first token."
+;;; ---------------------------------------------------------------------------
+
+(check-that "an ACP turn resolves at its terminal state"
+  (let* ((h (fresh-host))
+         (adapter (make-acp-adapter h))
+         (session (acp-on-session-start adapter "client-key"))
+         (result (acp-on-prompt adapter session "hello")))
+    (turn-terminal? result)))
+
+;;; ---------------------------------------------------------------------------
+;;; Invariant 15 — A task is a session.
+;;;
+;;; a2a.md §What A2A asks for: "One task maps to one harness session through the same
+;;; mapping every other protocol uses."
+;;; ---------------------------------------------------------------------------
+
+(check-that "an A2A task becomes a host session"
+  (let* ((h (fresh-host))
+         (adapter (make-a2a-adapter h))
+         (session (a2a-on-task-submitted adapter "task-1" "do it"))
+         (row (host-mapping h 'a2a "task-1")))
+    (and (session-id? session)
+         (equal? (mapping-internal row) session))))
+
+;;; ---------------------------------------------------------------------------
+;;; Invariant 16 — A reconnect resumes the same task.
+;;;
+;;; a2a.md §What A2A asks for: "A caller that reconnects resumes its own task rather
+;;; than starting a second one."
+;;; ---------------------------------------------------------------------------
+
+(check-that "an A2A reconnect resumes the same task"
+  (let* ((h (fresh-host))
+         (adapter (make-a2a-adapter h))
+         (first (a2a-on-task-submitted adapter "task-1" "do it"))
+         (again (a2a-on-task-submitted adapter "task-1" "do it again")))
+    (equal? first again)))
+
+;;; ---------------------------------------------------------------------------
+;;; Invariant 17 — The card is published, not derived.
+;;;
+;;; a2a.md §What the adapter supplies: "Capability discovery reads the card; the
+;;; harness's own capabilities are a property of the deployment."
+;;; ---------------------------------------------------------------------------
+
+(check-that "the adapter publishes a static card"
+  (let* ((h (fresh-host))
+         (adapter (make-a2a-adapter h #:card '((name . "eunomia"))))
+         (card (a2a-agent-card adapter)))
+    (equal? (assq-ref card 'name) "eunomia")))
+
+;;; ---------------------------------------------------------------------------
+;;; Invariant 18 — The bundle contains what it says.
+;;;
+;;; acp-app.md §What the bundle is: "The protocol host, the ACP adapter, the access
+;;; row, the surface rows an ACP client needs."
+;;; ---------------------------------------------------------------------------
+
+(check-that "the bundle declares the host, the adapter, the access row and the surface"
+  (let ((rows (bundle-rows (acp-app-bundle))))
+    (and (memq 'protocol-host rows)
+         (memq 'protocol-acp rows)
+         (memq 'access rows)
+         (memq 'surface rows))))
+
+;;; ---------------------------------------------------------------------------
+;;; Invariant 19 — A bundle is not a role.
+;;;
+;;; acp-app.md §What the bundle is: "Which role the deployment holds… is a property of
+;;; its own identity, not of the bundle it was assembled from."
+;;; ---------------------------------------------------------------------------
+
+(check-that "the same bundle serves deployments with different roles"
+  (let* ((bundle (acp-app-bundle))
+         (one (make-instance #:bundle bundle #:role 'orchestrator))
+         (two (make-instance #:bundle bundle #:role 'executor)))
+    (and (eq? (instance-role one) 'orchestrator)
+         (eq? (instance-role two) 'executor)
+         (eq? (instance-bundle one) (instance-bundle two)))))
+
+;;; ---------------------------------------------------------------------------
+;;; Invariant 20 — The access row ships with the bundle.
+;;;
+;;; acp-app.md §What this bundle guarantees: "A reachable deployment answers the
+;;; question of who may reach it."
+;;; ---------------------------------------------------------------------------
+
+(check-that "the bundle cannot be assembled without an access row"
+  (catch #t
+    (lambda () (assemble-bundle! (bundle-without (acp-app-bundle) 'access)) #f)
+    (lambda _ #t)))
+
+;;; ---------------------------------------------------------------------------
+
+(format #t "~%~a passed, ~a failed~%" passed failed)
+(exit (if (zero? failed) 0 1))
