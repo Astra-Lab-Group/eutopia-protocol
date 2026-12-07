@@ -1,0 +1,23 @@
+# Bilingual-pair consistency record for acp.md.
+# Keyed by heading POSITION (1-based ordinals), because a translated
+# heading does not share a slug. The trailing comment names the English
+# section, for a reader. Re-record with:
+#   python3 scripts/verify-pairing.py --write
+/1:  # ACP
+  en: 0f21183e3320a14e
+  zh: b857d5f14ca95392
+/2/2:  # ACP › Scope
+  en: 6cf5f445b9b69fdf
+  zh: ebeca7f0f0e04807
+/3/3:  # ACP › What ACP asks for
+  en: 0a49df0ec378375d
+  zh: 7172691a7429a2fb
+/4/4:  # ACP › What the adapter supplies
+  en: e79473146ff00b39
+  zh: fa871f71d734a80a
+/5/5:  # ACP › What this adapter does not do
+  en: 979dd54becf75390
+  zh: fda840644cc35e24
+/6/6:  # ACP › What this adapter guarantees
+  en: 8022881120c436b9
+  zh: 31258ed0c02ce987

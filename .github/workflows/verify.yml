@@ -1,0 +1,36 @@
+name: verify
+
+# Two platforms, one environment. GitHub starts the executor image; Forgejo's runner already
+# is one. Nothing here installs a tool — a missing tool goes into `guix.scm`.
+
+on:
+  pull_request:
+  push:
+    branches: [master, development]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: verify-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: check
+    runs-on: ${{ matrix.runner }}
+    container: ${{ matrix.container }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            container: ghcr.io/zhen-linhuo/reproducible-executors/executor-guixsd:latest
+          - runner: reproducible-guixsd
+            container: ""
+    steps:
+      - uses: actions/checkout@v4
+      - name: Bilingual documents and contracts
+        run: guix shell -D -f guix.scm -- make docs

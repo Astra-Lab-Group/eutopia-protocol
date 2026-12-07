@@ -1,0 +1,23 @@
+# Bilingual-pair consistency record for a2a.md.
+# Keyed by heading POSITION (1-based ordinals), because a translated
+# heading does not share a slug. The trailing comment names the English
+# section, for a reader. Re-record with:
+#   python3 scripts/verify-pairing.py --write
+/1:  # A2A
+  en: 41acd8e6b6388ad2
+  zh: 2b6466fbb60eab83
+/2/2:  # A2A › Scope
+  en: 5b65dfe66d2b6aa9
+  zh: 1f7545bb7025def7
+/3/3:  # A2A › What A2A asks for
+  en: 0569b96fb9f37db4
+  zh: 3f1388343ec7d854
+/4/4:  # A2A › What the adapter supplies
+  en: 8cacb983ef95ec88
+  zh: 8428edb741bef053
+/5/5:  # A2A › What this adapter does not do
+  en: de8a3f502e6c8199
+  zh: 9f011f813f167fb6
+/6/6:  # A2A › What this adapter guarantees
+  en: 45d917b694f33d05
+  zh: 651154f0292e5331

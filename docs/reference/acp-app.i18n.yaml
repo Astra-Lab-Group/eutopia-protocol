@@ -1,0 +1,20 @@
+# Bilingual-pair consistency record for acp-app.md.
+# Keyed by heading POSITION (1-based ordinals), because a translated
+# heading does not share a slug. The trailing comment names the English
+# section, for a reader. Re-record with:
+#   python3 scripts/verify-pairing.py --write
+/1:  # ACP app
+  en: 949213b6d8781260
+  zh: d35016456fac1a4c
+/2/2:  # ACP app › Scope
+  en: 77d0408b9110fcbf
+  zh: 47164b1933f42798
+/3/3:  # ACP app › What the bundle is
+  en: 90d9199c1f5ef214
+  zh: 1c7623b42ef9d7e9
+/4/4:  # ACP app › What the bundle does not decide
+  en: e3512a1b6aeff906
+  zh: 8bdaa799f15b0915
+/5/5:  # ACP app › What this bundle guarantees
+  en: c72faab82ebdf755
+  zh: 71dc2494571e43df

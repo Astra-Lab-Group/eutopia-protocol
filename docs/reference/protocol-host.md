@@ -1,0 +1,89 @@
+# Protocol host
+
+English | [中文](protocol-host.zh.md)
+
+## Scope
+
+This document fixes `eutopia-protocol-host`: the operations an external party may perform on a
+session, the mapping that makes them addressable, and the contract an adapter implements to
+translate its protocol into those operations. It does not define any adapter's wire format —
+that is each adapter's own — and it does not move the data plane: tokens, events and projections
+reach the caller through the session's own surface, not through this host.
+
+## Two planes
+
+**Control and data travel different paths, and the split is the point.**
+
+| Plane | Content | Path |
+|:--|:--|:--|
+| Control | Create, resume, close, prompt, cancel, select a model | This host |
+| Data | Token stream, session events, projections, attachments | The session's own surface |
+
+**A UI client attaches to the control plane directly; it is not an adapter.** Adapters serve
+external protocols and external platforms only, so a browser and a remote agent do not compete
+for the same code path.
+
+## The operations
+
+| Operation | Input | Output | Rule |
+|:--|:--|:--|:--|
+| `ensure-session` | Protocol, external session id, optional first prompt | Internal session id | Resumes when the key is mapped, creates otherwise |
+| `prompt` | Session id, content, options | A turn result | Resolves at the turn's terminal state |
+| `list-sessions` | Protocol, optional `all` | Session summaries | The caller's own protocol by default |
+| `close-session` | Internal session id | Terminal state | History is kept |
+| `cancel` | Session id | Terminal state | A separate path from `prompt` |
+| `delete-session` | Key | Mapping dropped, artefacts removed | Idempotent on an unknown key |
+| `rewind` | Key, inclusive event sequence | The new and the previous session ids | The caller's key now maps to the branch |
+| `select-model` | Session id, provider, model, reasoning effort | Confirmation | All three values are required |
+
+**The host owns one durable mapping.**
+
+| Field | Meaning |
+|:--|:--|
+| Protocol and external session id | The key the caller uses |
+| Internal session id | What the harness knows |
+| Creation time, last activity | What `list-sessions` reports |
+
+**The mapping lives outside the upstream session schema.** A restart restores it without
+touching an upstream format, so a protocol's own session representation is never the place a
+harness fact is stored.
+
+**A resume does not inherit a model.** An upstream that resumes a session carries no model
+selection, so the host supplies the composition's default. A session created through the host
+carries the model it was created with.
+
+## The adapter contract
+
+**An adapter translates a protocol into these operations; it does not implement them.**
+
+| Member | Purpose |
+|:--|:--|
+| `id` | The adapter's identity, equal to the plugin id |
+| `apply(host)` | Registration; receives the host handle |
+| `on-prompt`, `on-cancel`, `on-list`, `on-close` | Translate protocol events into host calls |
+| `handshake` | The static fields the protocol's handshake requires |
+
+**An adapter registers under a name and is selected by it.** Two adapters may be mounted at once,
+because they translate different protocols rather than competing for the same one.
+
+**The host performs no protocol's work.** It knows a mapping, an operation and a result; what a
+byte on the wire means is the adapter's to say.
+
+## What this component does not do
+
+| Not the host's | Whose |
+|:--|:--|
+| Speaking a protocol | The adapter |
+| Carrying tokens and events | The session's surface |
+| Deciding who may connect | `eutopia-access` |
+| Retaining a session past its history | A policy plugin built on `close-session` |
+
+## What this component guarantees
+
+| Guarantee | Consequence |
+|:--|:--|
+| One mapping, made once | A restart restores it without an upstream format |
+| Control and data are separate paths | A UI client is not an adapter |
+| A resume supplies the composition's default model | An upstream that carries none still gets one |
+| Deletion is idempotent | A sweeper can call it without checking first |
+| The host performs no protocol's work | One adapter cannot leak into another |
