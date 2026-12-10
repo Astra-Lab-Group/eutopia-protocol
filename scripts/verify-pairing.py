@@ -6,6 +6,13 @@ record `name.i18n.yaml`. The record stores, per heading position, the hash of
 the prose beneath it on each side. One side's hash changing while the record
 still holds the old value means that side moved without review.
 
+A hash record cannot tell whether the two sides say the same thing, and once
+both sides have been re-recorded it no longer tells whether they ever did. So
+the two sides are also compared with each other, structurally: a section with
+more bullets, or a table with more rows, on one side than the other fails, and
+`--write` refuses to record a pair that differs. A translation may reword a
+sentence; it may not drop an item the other side has.
+
 Sections are keyed by **position**, not by title. A translated heading does not
 share a slug with its original, so a title-keyed record reports every section
 as missing on both sides. Position is the one thing the two documents are
@@ -31,8 +38,22 @@ HEADING = re.compile(r"^(#{1,6})\s+(.*?)\s*$")
 FENCE = re.compile(r"^\s*(```|~~~)")
 
 
-def sections(text: str) -> tuple[dict[str, str], dict[str, str]]:
-    """Return (position key -> digest of prose, position key -> heading trail).
+def shape(body: str) -> tuple[int, int]:
+    """(bullets, table rows) in a section's prose.
+
+    Counted outside fenced code, which is excluded for the same reason it is
+    excluded from the hash: an example carries the same lines on both sides, so
+    counting them would report a translation defect where there is only an
+    untranslated example.
+    """
+    bullets = len(re.findall(r"^- ", body, re.M)) + len(re.findall(r"^\d+\. ", body, re.M))
+    rows = len(re.findall(r"^\|", body, re.M))
+    return bullets, rows
+
+
+def sections(text: str) -> tuple[dict[str, str], dict[str, str], dict[str, tuple[int, int]]]:
+    """Return (position key -> digest of prose, position key -> heading trail,
+    position key -> the section's shape).
 
     Fenced code is excluded: a code block carries the same content on both
     sides, so hashing it would report a translation defect where there is only
@@ -40,6 +61,7 @@ def sections(text: str) -> tuple[dict[str, str], dict[str, str]]:
     """
     digests: dict[str, str] = {}
     trails: dict[str, str] = {}
+    shapes: dict[str, tuple[int, int]] = {}
     stack: list[tuple[int, int]] = []  # (level, ordinal among siblings)
     titles: list[str] = []
     buf: list[str] = []
@@ -50,6 +72,7 @@ def sections(text: str) -> tuple[dict[str, str], dict[str, str]]:
         if current:
             body = "\n".join(buf).strip()
             digests[current] = hashlib.sha256(body.encode()).hexdigest()[:16]
+            shapes[current] = shape(body)
 
     for line in text.splitlines():
         if FENCE.match(line):
@@ -76,7 +99,7 @@ def sections(text: str) -> tuple[dict[str, str], dict[str, str]]:
         else:
             buf.append(line)
     flush()
-    return digests, trails
+    return digests, trails, shapes
 
 
 def read_record(path: Path) -> dict[str, dict[str, str]]:
@@ -126,16 +149,41 @@ def check(en_path: Path, write: bool) -> int:
         print(f"FAIL {en_path}: missing {rec_path.name}")
         return 2
 
-    en, trails = sections(en_path.read_text(encoding="utf-8"))
-    zh, _ = sections(zh_path.read_text(encoding="utf-8"))
+    en, trails, en_shape = sections(en_path.read_text(encoding="utf-8"))
+    zh, _, zh_shape = sections(zh_path.read_text(encoding="utf-8"))
+
+    def differences() -> list[str]:
+        """Sections whose two sides do not have the same shape.
+
+        A record of hashes cannot see this once both sides have been re-recorded,
+        which is why the two sides are compared with each other rather than with
+        the record.
+        """
+        out: list[str] = []
+        for key in sorted(set(en_shape) & set(zh_shape), key=order):
+            if en_shape[key] == zh_shape[key]:
+                continue
+            label = trails.get(key, "")
+            where = f"{key} ({label})" if label else key
+            eb, er = en_shape[key]
+            zb, zr = zh_shape[key]
+            out.append(f"  {where}: en has {eb} items / {er} table rows,"
+                       f" zh has {zb} items / {zr} table rows")
+        return out
 
     if write:
+        mismatch = differences()
+        if mismatch:
+            print(f"FAIL {en_path.name}: the two sides do not have the same shape")
+            print("\n".join(mismatch))
+            print("  fix both sides before re-recording")
+            return 1
         write_record(rec_path, en, zh, trails, en_path.name)
         print(f"RECORDED {en_path.name}: {len(set(en) | set(zh))} sections")
         return 0
 
     rec = read_record(rec_path)
-    problems: list[str] = []
+    problems: list[str] = differences()
 
     for key in sorted(set(en) | set(zh) | set(rec), key=order):
         want = rec.get(key)
