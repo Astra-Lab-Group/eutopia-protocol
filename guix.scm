@@ -10,7 +10,7 @@
              (guix packages))
 
 (package
-  (name "eutopia-delegation-dev")
+  (name "eutopia-protocol-dev")
   (version "0")
   (source #f)
   (build-system trivial-build-system)
@@ -21,7 +21,7 @@
                 python-mkdocs
                 python-mkdocs-material
                 python-pymdown-extensions))
-  (synopsis "Development environment for delegation")
+  (synopsis "Development environment for eutopia-protocol")
   (description
    "Guile, and the Python interpreter and site toolchain the document checks use. The
 components' own dependencies arrive when the components do.")
