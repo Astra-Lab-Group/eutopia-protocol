@@ -76,8 +76,18 @@ does is not."
      ((string=? method "session/list") (wire (adapter 'list)))
      (else (error "protocol-acp: no such method" method)))))
 
-(define* (acp-serve adapter #:optional (in (current-input-port)) (out (current-output-port)))
-  "Serve one connection: read a message, answer it, repeat until the input ends."
+(define* (acp-serve adapter #:optional (in (current-input-port)) (out (current-output-port))
+                    #:key (events #f))
+  "Serve one connection: push what the surface produced, then read a message and answer it,
+until the input ends. A notification carries no id, because the client does not reply to one."
+  (when events
+    (for-each (lambda (event)
+                (display (scm->json-string `(("jsonrpc" . "2.0")
+                                             ("method" . "session/update")
+                                             ("params" . ,(list->vector (map wire event))))) out)
+                (newline out))
+              (events))
+    (force-output out))
   (let loop ()
     (let ((line (read-line in)))
       (unless (eof-object? line)

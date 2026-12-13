@@ -39,6 +39,16 @@ else.
 | `session/close` | The session id | The terminal state |
 | `session/list` | — | The session summaries |
 
+**The server also pushes `session/update` notifications.** They carry no `id`, because the
+client does not reply to one: a notification per text delta the session's surface produces, and
+one carrying the terminating marker when the turn ends. The transport writes them on the same
+stream as replies, so a client reads one line at a time and tells them apart by the presence of
+an `id`.
+
+**The notification is the surface's, carried by this transport.** The control path answers a
+method; the data path is the session's own surface, and what this adapter does is put it on the
+wire without changing what it says.
+
 **The reply carries no token stream.** A method answers with its result or with a JSON-RPC
 error; tokens travel on the session's own surface, which this transport does not carry.
 
