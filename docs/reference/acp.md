@@ -25,6 +25,23 @@ what comes back.**
 disconnects and returns resumes the same harness session rather than opening a second one,
 because its key is already mapped.
 
+## The wire
+
+**JSON-RPC 2.0 over stdio, one message per line.** The method names are ACP's, and the mapping
+in the table above is total: every method names a host operation and no method does anything
+else.
+
+| Method | Parameters | Result |
+|:--|:--|:--|
+| `session/start` | The client's session key | The session id |
+| `session/prompt` | The session id, the turn's text | The turn's terminal state |
+| `session/cancel` | The session id | The terminal state after the cancel |
+| `session/close` | The session id | The terminal state |
+| `session/list` | — | The session summaries |
+
+**The reply carries no token stream.** A method answers with its result or with a JSON-RPC
+error; tokens travel on the session's own surface, which this transport does not carry.
+
 ## What the adapter supplies
 
 | Member | Value |
