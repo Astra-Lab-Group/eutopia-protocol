@@ -5,10 +5,15 @@
 ;;; reads the session's own surface.
 
 (define-module (eutopia protocol-acp)
+  #:use-module (srfi srfi-1)
+  #:use-module (ice-9 format)
+  #:use-module (ice-9 rdelim)
+  #:use-module (json)
   #:use-module (eutopia protocol-host)
   #:export (component-provides component-version
             make-acp-adapter acp-adapter-id
             acp-on-session-start acp-on-prompt acp-on-cancel acp-on-close
+            acp-dispatch acp-serve
             protocol-acp-effect-body))
 
 (define (component-provides) '(eutopia-protocol-acp))
@@ -41,6 +46,61 @@ does is not."
 
 (define (acp-on-close adapter session)
   (adapter 'close session))
+
+;;; ---------------------------------------------------------------------------
+;;; The wire
+;;; ---------------------------------------------------------------------------
+;;;
+;;; acp.md §The wire: JSON-RPC 2.0 over stdio, one message per line, the method names ACP's
+;;; and the mapping total. The reply carries a result or an error and never a token.
+
+;;; The host's values are records; the wire has JSON. This is the only place the two meet.
+(define (wire value)
+  (cond ((session-id? value) (symbol->string (session-id-value value)))
+        ((turn-result? value) (symbol->string (turn-result-state value)))
+        ((and (list? value) (every pair? value))
+         (map (lambda (p) (cons (car p) (wire (cdr p)))) value))
+        ((list? value) (map wire value))
+        ((symbol? value) (symbol->string value))
+        (else value)))
+
+(define (acp-dispatch adapter method params)
+  "One ACP method, as the host operation the mapping names."
+  (let ((key (if (pair? params) (car params) #f))
+        (text (if (and (pair? params) (pair? (cdr params))) (cadr params) "")))
+    (cond
+     ((string=? method "session/start") (wire (acp-on-session-start adapter key)))
+     ((string=? method "session/prompt") (wire (acp-on-prompt adapter key text)))
+     ((string=? method "session/cancel") (wire (acp-on-cancel adapter key)))
+     ((string=? method "session/close") (wire (acp-on-close adapter key)))
+     ((string=? method "session/list") (wire (adapter 'list)))
+     (else (error "protocol-acp: no such method" method)))))
+
+(define* (acp-serve adapter #:optional (in (current-input-port)) (out (current-output-port)))
+  "Serve one connection: read a message, answer it, repeat until the input ends."
+  (let loop ()
+    (let ((line (read-line in)))
+      (unless (eof-object? line)
+        (unless (string-null? (string-trim-both line))
+          (let* ((request (catch #t
+                            (lambda () (json-string->scm line))
+                            (lambda (key . args) #f)))
+                 (id (and (list? request) (assoc-ref request "id")))
+                 (method (and (list? request) (assoc-ref request "method")))
+                 (params (and (list? request) (assoc-ref request "params")))
+                 (reply
+                  (catch #t
+                    (lambda ()
+                      `(("jsonrpc" . "2.0") ("id" . ,id)
+                        ("result" . ,(acp-dispatch adapter method (or params '())))))
+                    (lambda (key . args)
+                      `(("jsonrpc" . "2.0") ("id" . ,id)
+                        ("error" . (("code" . -32603)
+                                    ("message" . ,(format #f "~a: ~a" key args)))))))))
+            (display (scm->json-string reply) out)
+            (newline out)
+            (force-output out)))
+        (loop)))))
 
 (define (protocol-acp-effect-body ctx config)
   (error "protocol-acp: the effect body needs the host it translates onto"))

@@ -15,9 +15,9 @@
             host-adapters register-adapter! find-adapter
             make-adapter register-ui-client! ui-client? adapter? adapter-id
             host-protocol-state turn-terminal?
-            session-id? session-model-selection default-model-selection
+            session-id? session-id-value session-model-selection default-model-selection
             model-selection? model-selection-provider model-selection-model model-selection-reasoning
-            set-prompt-hook! turn-result? token-stream?
+            set-prompt-hook! turn-result? token-stream? turn-result-state
             component-provides component-version protocol-host-effect-body))
 
 ;;; ---------------------------------------------------------------------------
