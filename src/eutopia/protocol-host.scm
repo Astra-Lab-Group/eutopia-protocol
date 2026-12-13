@@ -13,7 +13,8 @@
             delete-session rewind select-model
             host-mapping mapping-internal mapping-created mapping-activity
             host-adapters register-adapter! find-adapter
-            register-ui-client! ui-client? adapter? adapter-id
+            make-adapter register-ui-client! ui-client? adapter? adapter-id
+            host-protocol-state
             session-id? turn-result? token-stream?
             component-provides component-version protocol-host-effect-body))
 
@@ -86,6 +87,10 @@ twice, which is what a restart is."
   (unless backend
     (error "protocol-host: a host needs a session backend"))
   (%make-host store backend '() '()))
+
+;;; "The host performs no protocol's work": it holds no wire-format state at all, and says so
+;;; with an empty list rather than by leaving the question unanswered.
+(define (host-protocol-state h) '())
 
 (define (host-restart h)
   "The same mapping, a fresh host. Nothing upstream is touched."
@@ -222,7 +227,7 @@ answer carries, so a caller can close it."
 ;;; registered, and only one of them translates a protocol.
 
 (define-record-type <adapter>
-  (make-adapter-record name) adapter?
+  (make-adapter name) adapter?
   (name adapter-id))
 
 (define-record-type <ui-client>
