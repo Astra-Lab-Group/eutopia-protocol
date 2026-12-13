@@ -45,6 +45,11 @@ one carrying the terminating marker when the turn ends. The transport writes the
 stream as replies, so a client reads one line at a time and tells them apart by the presence of
 an `id`.
 
+**The transport offers the writer; the deployment calls it.** `acp-notifier` takes a
+connection's output and returns the procedure a deployment's event sink calls with one event. The
+binding is the deployment's, because the sink belongs to the harness and this layer is the
+harness's client; the encoding is the transport's, because the connection is.
+
 **The notification is the turn's, carried by this transport.** The control path answers a
 method; the data path is the turn's own stream, and what this adapter does is put it on the
 wire without changing what it says.

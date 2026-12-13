@@ -13,7 +13,7 @@
   #:export (component-provides component-version
             make-acp-adapter acp-adapter-id
             acp-on-session-start acp-on-prompt acp-on-cancel acp-on-close
-            acp-dispatch acp-serve
+            acp-dispatch acp-serve acp-notifier
             protocol-acp-effect-body))
 
 (define (component-provides) '(eutopia-protocol-acp))
@@ -76,18 +76,25 @@ does is not."
      ((string=? method "session/list") (wire (adapter 'list)))
      (else (error "protocol-acp: no such method" method)))))
 
-(define* (acp-serve adapter #:optional (in (current-input-port)) (out (current-output-port))
-                    #:key (events #f))
-  "Serve one connection: push what the surface produced, then read a message and answer it,
-until the input ends. A notification carries no id, because the client does not reply to one."
-  (when events
-    (for-each (lambda (event)
-                (display (scm->json-string `(("jsonrpc" . "2.0")
-                                             ("method" . "session/update")
-                                             ("params" . ,(list->vector (map wire event))))) out)
-                (newline out))
-              (events))
-    (force-output out))
+(define (acp-notifier out)
+  "The writer a deployment's event sink calls, one notification per event, on OUT.
+
+   The transport owns the connection, so it owns the encoding; the deployment owns the binding,
+   because the sink is the harness's and the protocol layer is the harness's client. A
+   notification carries no id: the client does not reply to one."
+  (lambda (event)
+    (display (scm->json-string `(("jsonrpc" . "2.0")
+                                 ("method" . "session/update")
+                                 ("params" . ,(list->vector (map wire event))))) out)
+    (newline out)
+    (force-output out)))
+
+(define* (acp-serve adapter #:optional (in (current-input-port)) (out (current-output-port)))
+  "Serve one connection: read a message and answer it, until the input ends.
+
+   What the surface produced does not arrive here. A deployment binds its sink to
+   `acp-notifier` on this connection's output, so notifications are written while the method
+   that produced them still runs, by the one writer the connection has."
   (let loop ()
     (let ((line (read-line in)))
       (unless (eof-object? line)
