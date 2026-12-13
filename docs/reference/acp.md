@@ -40,17 +40,17 @@ else.
 | `session/list` | — | The session summaries |
 
 **The server also pushes `session/update` notifications.** They carry no `id`, because the
-client does not reply to one: a notification per text delta the session's surface produces, and
+client does not reply to one: a notification per text delta the turn produces, and
 one carrying the terminating marker when the turn ends. The transport writes them on the same
 stream as replies, so a client reads one line at a time and tells them apart by the presence of
 an `id`.
 
-**The notification is the surface's, carried by this transport.** The control path answers a
-method; the data path is the session's own surface, and what this adapter does is put it on the
+**The notification is the turn's, carried by this transport.** The control path answers a
+method; the data path is the turn's own stream, and what this adapter does is put it on the
 wire without changing what it says.
 
 **The reply carries no token stream.** A method answers with its result or with a JSON-RPC
-error; tokens travel on the session's own surface, which this transport does not carry.
+error; tokens travel on the turn's own stream, which this transport does not carry.
 
 ## What the adapter supplies
 
@@ -62,13 +62,13 @@ error; tokens travel on the session's own surface, which this transport does not
 | `on-cancel` | Ends the turn; the record keeps what it had |
 
 **ACP is a control-plane protocol.** It does not receive the token stream; a client that wants
-tokens reads them from the session's own surface, which is where they belong.
+tokens reads them from the turn's own stream, which is where they belong.
 
 ## What this adapter does not do
 
 | Not this adapter's | Whose |
 |:--|:--|
-| Carrying tokens and events | The session's surface |
+| Carrying tokens and events | The turn's stream |
 | Deciding who may connect | `eutopia-access` |
 | Deciding what a prompt means | The session |
 | Starting a child agent | `eutopia-subagent` |
