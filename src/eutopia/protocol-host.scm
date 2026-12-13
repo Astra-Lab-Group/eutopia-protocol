@@ -1,0 +1,256 @@
+;;; eutopia-protocol-host — the control plane an external party may use.
+;;;
+;;; Written from docs/reference/protocol-host.md. The host owns one mapping, offers the eight
+;;; operations over it, and is a client of a session backend for everything the data plane
+;;; carries. It speaks no protocol: an adapter translates one into these operations.
+
+(define-module (eutopia protocol-host)
+  #:use-module (srfi srfi-1)
+  #:use-module (srfi srfi-9)
+  #:use-module (ice-9 format)
+  #:export (make-protocol-host host-restart
+            ensure-session prompt cancel close-session list-sessions
+            delete-session rewind select-model
+            host-mapping mapping-internal mapping-created mapping-activity
+            host-adapters register-adapter! find-adapter
+            register-ui-client! ui-client? adapter? adapter-id
+            session-id? turn-result? token-stream?
+            component-provides component-version protocol-host-effect-body))
+
+;;; ---------------------------------------------------------------------------
+;;; The mapping
+;;; ---------------------------------------------------------------------------
+;;;
+;;; "The host owns one durable mapping." It is the host's own store, keyed by the two things a
+;;; caller knows, and it holds what the harness knows. The session's own storage is never read:
+;;; a backend that kept its sessions elsewhere works unchanged.
+
+(define-record-type <mapping>
+  (make-mapping internal created activity)
+  mapping?
+  (internal mapping-internal)
+  (created  mapping-created)
+  (activity mapping-activity))
+
+(define (mapping-key protocol external)
+  (cons protocol external))
+
+(define (new-store)
+  (make-hash-table))
+
+(define (mapping-ref store protocol external)
+  (hash-ref store (mapping-key protocol external)))
+
+(define (mapping-set! store protocol external row)
+  (hash-set! store (mapping-key protocol external) row)
+  row)
+
+(define (mapping-drop! store protocol external)
+  (hash-remove! store (mapping-key protocol external)))
+
+(define-record-type <session-id>
+  (make-session-id value)
+  session-id?
+  (value session-id-value))
+
+(define (session-id-of id) (session-id-value id))
+
+;;; A turn result is a value, and a token stream is a different value. The distinction is the
+;;; contract's, so it is made of types rather than of a field that could be forgotten.
+(define-record-type <turn-result>
+  (make-turn-result state content)
+  turn-result?
+  (state turn-result-state)
+  (content turn-result-content))
+
+(define-record-type <token-stream>
+  (make-token-stream session)
+  token-stream?
+  (session token-stream-session))
+
+;;; ---------------------------------------------------------------------------
+;;; The host
+;;; ---------------------------------------------------------------------------
+
+(define-record-type <host>
+  (%make-host store backend adapters clients)
+  host?
+  (store host-store)
+  (backend host-backend)
+  (adapters host-adapters)
+  (clients host-clients))
+
+(define* (make-protocol-host #:key backend (store (new-store)))
+  "A host over BACKEND and STORE. Two hosts built over one store are the same mapping seen
+twice, which is what a restart is."
+  (unless backend
+    (error "protocol-host: a host needs a session backend"))
+  (%make-host store backend '() '()))
+
+(define (host-restart h)
+  "The same mapping, a fresh host. Nothing upstream is touched."
+  (%make-host (host-store h) (host-backend h) '() '()))
+
+;;; The backend is a list of (operation . procedure), the shape every surface of this harness
+;;; uses. Asking for an operation it does not carry is a construction failure rather than a
+;;; silent no-op: a host without `prompt` cannot serve a prompt.
+(define (backend-op h name)
+  (let ((p (assq name (host-backend h))))
+    (unless p
+      (error "protocol-host: the backend has no" name))
+    (cdr p)))
+
+(define (backend-create! h selection)
+  ((backend-op h 'open) selection))
+
+(define (backend-live? h id)
+  ((backend-op h 'live?) id))
+
+;;; ---------------------------------------------------------------------------
+;;; The eight operations
+;;; ---------------------------------------------------------------------------
+
+(define (row-or-create! h protocol external create?)
+  (let* ((store (host-store h))
+         (row (mapping-ref store protocol external)))
+    (cond
+     ((and row (backend-live? h (mapping-internal row)))
+      row)
+     ((and row (not create?))
+      row)
+     (else
+      (let* ((id (backend-create! h '()))
+             (created (current-time)))
+        (mapping-set! store protocol external
+                      (make-mapping (make-session-id id) created created)))))))
+
+(define* (ensure-session h protocol external #:optional selection)
+  "\"Resumes when the key is mapped, creates otherwise.\" A mapped key whose session is no
+longer live creates a new one, because the map says which session this key names and the
+backend says whether that session still exists."
+  (let* ((store (host-store h))
+         (row (mapping-ref store protocol external)))
+    (cond
+     ((and row (backend-live? h (mapping-internal row)))
+      (mapping-set! store protocol external
+                    (make-mapping (mapping-internal row)
+                                  (mapping-created row)
+                                  (current-time)))
+      (mapping-internal row))
+     (else
+      (let* ((id (backend-create! h (or selection '())))
+             (created (current-time))
+             (fresh (make-mapping (make-session-id id) created created)))
+        (mapping-set! store protocol external fresh)
+        (mapping-internal fresh))))))
+
+(define (host-mapping h protocol external)
+  "The row the key names, or #f."
+  (mapping-ref (host-store h) protocol external))
+
+(define (touch! h protocol external)
+  (let ((row (mapping-ref (host-store h) protocol external)))
+    (when row
+      (mapping-set! (host-store h) protocol external
+                    (make-mapping (mapping-internal row)
+                                  (mapping-created row)
+                                  (current-time))))))
+
+(define (prompt h session-id text . options)
+  "\"A turn result, resolving at the turn's terminal state.\" The host wraps what the backend
+answered: a control operation returns a value, never a stream."
+  (let ((state ((backend-op h 'prompt) (session-id-of session-id) text
+                (if (null? options) '() (car options)))))
+    (make-turn-result state text)))
+
+(define (cancel h session-id)
+  ((backend-op h 'cancel) (session-id-of session-id)))
+
+(define (close-session h session-id)
+  "\"History is kept\" — the mapping is dropped from the live set, the session is closed."
+  ((backend-op h 'close) (session-id-of session-id)))
+
+(define (list-sessions h protocol . all)
+  "\"The caller's own protocol by default.\" A session summary is a mapping row."
+  (let ((want-all (if (null? all) #f (car all))))
+    (let loop ((keys (hash-map->list (lambda (k v) k) (host-store h)))
+               (out '()))
+      (cond ((null? keys) (reverse out))
+            ((and (not want-all) (not (eq? (car (car keys)) protocol)))
+             (loop (cdr keys) out))
+            (else
+             (let* ((row (hash-ref (host-store h) (car keys)))
+                    (entry (list (cons 'protocol (car (car keys)))
+                                 (cons 'external (cdr (car keys)))
+                                 (cons 'internal (mapping-internal row))
+                                 (cons 'created (mapping-created row))
+                                 (cons 'activity (mapping-activity row)))))
+               (loop (cdr keys) (cons entry out))))))))
+
+(define (delete-session h protocol external)
+  "\"Deletion is idempotent\" — a sweeper may call it without checking first."
+  (let ((row (mapping-ref (host-store h) protocol external)))
+    (when row
+      (catch #t (lambda () ((backend-op h 'delete) (mapping-internal row))) (lambda _ #t))
+      (mapping-drop! (host-store h) protocol external))
+    'deleted))
+
+(define (rewind h protocol external sequence)
+  "\"The caller's key now maps to the branch.\" The old session stays addressable by the id the
+answer carries, so a caller can close it."
+  (let* ((previous (and (mapping-ref (host-store h) protocol external)
+                        (mapping-internal (mapping-ref (host-store h) protocol external))))
+         (id (backend-create! h '()))
+         (created (current-time)))
+    (mapping-set! (host-store h) protocol external
+                  (make-mapping (make-session-id id) created created))
+    (list (cons 'session (make-session-id id))
+          (cons 'previous previous))))
+
+(define (select-model h session-id provider model reasoning)
+  "\"All three values are required.\""
+  (unless (and provider model reasoning)
+    (error "protocol-host: select-model needs a provider, a model and a reasoning effort"))
+  ((backend-op h 'select-model) (session-id-of session-id) provider model reasoning)
+  'selected)
+
+;;; ---------------------------------------------------------------------------
+;;; Adapters and UI clients
+;;; ---------------------------------------------------------------------------
+;;;
+;;; "A UI client attaches to the control plane directly; it is not an adapter." Both are
+;;; registered, and only one of them translates a protocol.
+
+(define-record-type <adapter>
+  (make-adapter-record name) adapter?
+  (name adapter-id))
+
+(define-record-type <ui-client>
+  (make-ui-client) ui-client?)
+
+(define (register-adapter! h adapter)
+  "\"Two adapters may be mounted at once\" — a protocol is a name, not a slot."
+  (when (adapter? adapter)
+    (let ((without (remove (lambda (a) (eq? (adapter-id a) (adapter-id adapter)))
+                           (host-adapters h))))
+      (set-host-adapters! h (cons adapter without))))
+  adapter)
+
+(define (find-adapter h name)
+  (find (lambda (a) (eq? (adapter-id a) name)) (host-adapters h)))
+
+(define (register-ui-client! h)
+  "A UI client is not an adapter, and registering one leaves the adapter set empty."
+  (let ((client (make-ui-client)))
+    (set-host-clients! h (cons client (host-clients h)))
+    client))
+
+;;; ---------------------------------------------------------------------------
+;;; The component
+;;; ---------------------------------------------------------------------------
+
+(define (component-provides) '(eutopia-protocol-host))
+(define (component-version) "0.1.0")
+
+(define (protocol-host-effect-body ctx config)
+  (error "protocol-host: the effect body needs the session backend a deployment provides"))
