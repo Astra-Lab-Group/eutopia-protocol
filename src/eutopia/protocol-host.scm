@@ -14,7 +14,7 @@
             host-mapping mapping-internal mapping-created mapping-activity
             host-adapters register-adapter! find-adapter
             make-adapter register-ui-client! ui-client? adapter? adapter-id
-            host-protocol-state
+            host-protocol-state turn-terminal?
             session-id? turn-result? token-stream?
             component-provides component-version protocol-host-effect-body))
 
@@ -64,6 +64,10 @@
   (state turn-result-state)
   (content turn-result-content))
 
+;;; "Resolves at the turn's terminal state, not at the first token." A turn result is always
+;;; terminal, because the control plane only ever receives a whole turn.
+(define (turn-terminal? result) (turn-result? result))
+
 (define-record-type <token-stream>
   (make-token-stream session)
   token-stream?
@@ -78,8 +82,8 @@
   host?
   (store host-store)
   (backend host-backend)
-  (adapters host-adapters)
-  (clients host-clients))
+  (adapters host-adapters set-host-adapters!)
+  (clients host-clients set-host-clients!))
 
 (define* (make-protocol-host #:key backend (store (new-store)))
   "A host over BACKEND and STORE. Two hosts built over one store are the same mapping seen
