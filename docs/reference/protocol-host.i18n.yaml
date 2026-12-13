@@ -15,12 +15,15 @@
 /4/4:  # Protocol host › The operations
   en: 199ec47a4aba5ffd
   zh: 437fd3de7c7fbf3f
-/5/5:  # Protocol host › The adapter contract
+/5/5:  # Protocol host › What the host needs from a session
+  en: 508630e328f1eb66
+  zh: 969889aae5b9e8cd
+/6/6:  # Protocol host › The adapter contract
   en: ad000fd45999cc2f
   zh: 88fe808a4fb131a6
-/6/6:  # Protocol host › What this component does not do
+/7/7:  # Protocol host › What this component does not do
   en: ebe8eba7f6d3e58f
   zh: 40377e8a79f76a6d
-/7/7:  # Protocol host › What this component guarantees
+/8/8:  # Protocol host › What this component guarantees
   en: 13d7100adcd6b2f4
   zh: 8ac95a7d26bd5cd8

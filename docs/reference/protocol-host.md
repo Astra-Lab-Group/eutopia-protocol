@@ -52,6 +52,31 @@ harness fact is stored.
 selection, so the host supplies the composition's default. A session created through the host
 carries the model it was created with.
 
+## What the host needs from a session
+
+**A session backend is the harness's session surface, and the host is a client of it.** The
+host opens no runtime of its own: it creates, addresses and closes what the backend owns, and
+the data plane stays there. The interface has seven operations and no more — a backend that
+offered a wire format would be an adapter, which is a different thing.
+
+| Operation | Input | Output |
+|:--|:--|:--|
+| `open` | An optional model selection | A session id |
+| `live?` | A session id | Whether the session exists |
+| `prompt` | A session id, content, options | A turn result |
+| `cancel` | A session id | Terminal state |
+| `close` | A session id | Terminal state |
+| `delete` | A session id | Unspecified |
+| `select-model` | A session id, provider, model, reasoning effort | Unspecified |
+
+**The mapping is the host's; the session is the backend's.** The host stores which external
+key names which session id, asks the backend whether that id is still live, and creates a new
+one when it is not. It never reads the session's own storage, so a backend that kept its
+sessions elsewhere would work unchanged.
+
+**A resume supplies the model selection the deployment configured**, because an upstream
+resume carries none. A session the host created keeps the selection it was created with.
+
 ## The adapter contract
 
 **An adapter translates a protocol into these operations; it does not implement them.**
