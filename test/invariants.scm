@@ -358,5 +358,42 @@
 
 ;;; ---------------------------------------------------------------------------
 
+;;; ---------------------------------------------------------------------------
+;;; The first acceptance, at the protocol level: an ACP client opens a session, sends a prompt,
+;;; and closes, over a run the deployment supplies.
+;;; ---------------------------------------------------------------------------
+
+(check-that "an ACP client opens a session, prompts and closes over one run"
+  (let* ((out (open-output-string))
+         (tasks '())
+         (run (lambda (task) (set! tasks (cons task tasks)) '(done)))
+         (in (open-input-string
+              (string-append
+               "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/start\",\"params\":[\"client-key\"]}\n"
+               "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/prompt\",\"params\":[\"client-key\",\"probe-task\"]}\n"
+               "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/close\",\"params\":[\"client-key\"]}\n"))))
+    (acp-app-serve run #:in in #:out out)
+    (let ((text (get-output-string out)))
+      (and (string-contains text "\"id\":1")
+           (string-contains text "\"id\":2")
+           (string-contains text "\"id\":3")
+           (equal? tasks '("probe-task"))
+           (not (string-contains text "\"error\""))
+           #t))))
+
+(check-that "a second prompt on a finished run is refused rather than answered"
+  (let* ((out (open-output-string))
+         (run (lambda (task) '(done)))
+         (in (open-input-string
+              (string-append
+               "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/start\",\"params\":[\"k\"]}\n"
+               "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/prompt\",\"params\":[\"k\",\"first\"]}\n"
+               "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/prompt\",\"params\":[\"k\",\"second\"]}\n"))))
+    (acp-app-serve run #:in in #:out out)
+    (let ((text (get-output-string out)))
+      (and (string-contains text "closed")
+           #t))))
+
+
 (format #t "~%~a passed, ~a failed~%" passed failed)
 (exit (if (zero? failed) 0 1))

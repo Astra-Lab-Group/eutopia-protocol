@@ -21,6 +21,11 @@
 
 (define (acp-adapter-id) 'acp)
 
+(define (as-session host key)
+  "A key from the wire is an external identifier; the host's operations take a session. A caller
+   that already holds one passes it through, so resolving twice cannot create a second session."
+  (if (session-id? key) key (ensure-session host 'acp key)))
+
 (define (make-acp-adapter host)
   "The adapter as the host needs it: a procedure of an operation and its arguments, every one
 of which is a host operation. What an ACP byte means is this module's to say; what a session
@@ -29,9 +34,9 @@ does is not."
     (case operation
       ((id) 'acp)
       ((session-start) (apply ensure-session host 'acp args))
-      ((prompt) (apply prompt host args))
-      ((cancel) (apply cancel host args))
-      ((close) (apply close-session host args))
+      ((prompt) (apply prompt host (as-session host (car args)) (cdr args)))
+      ((cancel) (cancel host (as-session host (car args))))
+      ((close) (close-session host (as-session host (car args))))
       ((list) (list-sessions host 'acp))
       (else (error "protocol-acp: not an ACP operation" operation)))))
 
@@ -66,8 +71,13 @@ does is not."
 
 (define (acp-dispatch adapter method params)
   "One ACP method, as the host operation the mapping names."
-  (let ((key (if (pair? params) (car params) #f))
-        (text (if (and (pair? params) (pair? (cdr params))) (cadr params) "")))
+  ;; guile-json parses a JSON array as a vector, so a positional argument arrives in one of two
+  ;; shapes. Normalising here rather than in every branch means one place decides.
+  (let* ((params (cond ((vector? params) (vector->list params))
+                       ((list? params) params)
+                       (else '())))
+         (key (if (pair? params) (car params) #f))
+         (text (if (and (pair? params) (pair? (cdr params))) (cadr params) "")))
     (cond
      ((string=? method "session/start") (wire (acp-on-session-start adapter key)))
      ((string=? method "session/prompt") (wire (acp-on-prompt adapter key text)))
