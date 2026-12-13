@@ -82,6 +82,14 @@ key names which session id, asks the backend whether that id is still live, and 
 one when it is not. It never reads the session's own storage, so a backend that kept its
 sessions elsewhere would work unchanged.
 
+**A session identifier carries the model selection it was created with.** A resume carries
+the deployment's default instead, and that default has no provider: nothing chose one for it.
+`session-model-selection` reads it, so a caller can tell the two apart.
+
+**The host offers a prompt hook for observing the paths.** `set-prompt-hook!` replaces what
+`prompt` does. It exists so that a caller can prove `cancel` does not travel through `prompt`,
+and it is not a place to implement a prompt.
+
 **A resume supplies the model selection the deployment configured**, because an upstream
 resume carries none. A session the host created keeps the selection it was created with.
 

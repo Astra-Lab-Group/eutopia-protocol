@@ -15,7 +15,8 @@
             host-adapters register-adapter! find-adapter
             make-adapter register-ui-client! ui-client? adapter? adapter-id
             host-protocol-state turn-terminal?
-            session-id? turn-result? token-stream?
+            session-id? session-model-selection model-selection? default-model-selection
+            set-prompt-hook! turn-result? token-stream?
             component-provides component-version protocol-host-effect-body))
 
 ;;; ---------------------------------------------------------------------------
@@ -49,10 +50,22 @@
 (define (mapping-drop! store protocol external)
   (hash-remove! store (mapping-key protocol external)))
 
+(define-record-type <model-selection>
+  (make-model-selection provider model reasoning)
+  model-selection?
+  (provider model-selection-provider)
+  (model model-selection-model)
+  (reasoning model-selection-reasoning))
+
+(define (default-model-selection)
+  "The deployment's default: no provider, because nothing chose one for this session."
+  (make-model-selection #f #f #f))
+
 (define-record-type <session-id>
-  (make-session-id value)
+  (make-session-id value selection)
   session-id?
-  (value session-id-value))
+  (value session-id-value)
+  (selection session-model-selection))
 
 (define (session-id-of id) (session-id-value id))
 
@@ -78,19 +91,27 @@
 ;;; ---------------------------------------------------------------------------
 
 (define-record-type <host>
-  (%make-host store backend adapters clients)
+  (%make-host store backend adapters clients hook)
   host?
   (store host-store)
   (backend host-backend)
   (adapters host-adapters set-host-adapters!)
-  (clients host-clients set-host-clients!))
+  (clients host-clients set-host-clients!)
+  (hook host-prompt-hook set-host-prompt-hook!))
+
+(define (set-prompt-hook! h hook)
+  "Replace what `prompt` does, so a caller can observe which path a cancel takes. It is not a
+place to implement a prompt."
+  (set-host-prompt-hook! h hook)
+  h)
+
 
 (define* (make-protocol-host #:key backend (store (new-store)))
   "A host over BACKEND and STORE. Two hosts built over one store are the same mapping seen
 twice, which is what a restart is."
   (unless backend
     (error "protocol-host: a host needs a session backend"))
-  (%make-host store backend '() '()))
+  (%make-host store backend '() '() #f))
 
 ;;; "The host performs no protocol's work": it holds no wire-format state at all, and says so
 ;;; with an empty list rather than by leaving the question unanswered.
@@ -98,7 +119,7 @@ twice, which is what a restart is."
 
 (define (host-restart h)
   "The same mapping, a fresh host. Nothing upstream is touched."
-  (%make-host (host-store h) (host-backend h) '() '()))
+  (%make-host (host-store h) (host-backend h) '() '() (host-prompt-hook h)))
 
 ;;; The backend is a list of (operation . procedure), the shape every surface of this harness
 ;;; uses. Asking for an operation it does not carry is a construction failure rather than a
@@ -113,7 +134,7 @@ twice, which is what a restart is."
   ((backend-op h 'open) selection))
 
 (define (backend-live? h id)
-  ((backend-op h 'live?) id))
+  ((backend-op h 'live?) (if (session-id? id) (session-id-value id) id)))
 
 ;;; ---------------------------------------------------------------------------
 ;;; The eight operations
@@ -131,7 +152,7 @@ twice, which is what a restart is."
       (let* ((id (backend-create! h '()))
              (created (current-time)))
         (mapping-set! store protocol external
-                      (make-mapping (make-session-id id) created created)))))))
+                      (make-mapping (make-session-id id (default-model-selection)) created created)))))))
 
 (define* (ensure-session h protocol external #:optional selection)
   "\"Resumes when the key is mapped, creates otherwise.\" A mapped key whose session is no
@@ -149,7 +170,7 @@ backend says whether that session still exists."
      (else
       (let* ((id (backend-create! h (or selection '())))
              (created (current-time))
-             (fresh (make-mapping (make-session-id id) created created)))
+             (fresh (make-mapping (make-session-id id (default-model-selection)) created created)))
         (mapping-set! store protocol external fresh)
         (mapping-internal fresh))))))
 
@@ -168,16 +189,19 @@ backend says whether that session still exists."
 (define (prompt h session-id text . options)
   "\"A turn result, resolving at the turn's terminal state.\" The host wraps what the backend
 answered: a control operation returns a value, never a stream."
-  (let ((state ((backend-op h 'prompt) (session-id-of session-id) text
-                (if (null? options) '() (car options)))))
+  (let* ((options (if (null? options) '() (car options)))
+         (hook (host-prompt-hook h))
+         (state (if hook
+                    (hook h session-id text options)
+                    ((backend-op h 'prompt) (session-id-value session-id) text options))))
     (make-turn-result state text)))
 
 (define (cancel h session-id)
-  ((backend-op h 'cancel) (session-id-of session-id)))
+  ((backend-op h 'cancel) (session-id-value session-id)))
 
 (define (close-session h session-id)
   "\"History is kept\" — the mapping is dropped from the live set, the session is closed."
-  ((backend-op h 'close) (session-id-of session-id)))
+  ((backend-op h 'close) (session-id-value session-id)))
 
 (define (list-sessions h protocol . all)
   "\"The caller's own protocol by default.\" A session summary is a mapping row."
@@ -200,9 +224,9 @@ answered: a control operation returns a value, never a stream."
   "\"Deletion is idempotent\" — a sweeper may call it without checking first."
   (let ((row (mapping-ref (host-store h) protocol external)))
     (when row
-      (catch #t (lambda () ((backend-op h 'delete) (mapping-internal row))) (lambda _ #t))
+      (catch #t (lambda () ((backend-op h 'delete) (session-id-value (mapping-internal row)))) (lambda _ #t))
       (mapping-drop! (host-store h) protocol external))
-    'deleted))
+    #t))
 
 (define (rewind h protocol external sequence)
   "\"The caller's key now maps to the branch.\" The old session stays addressable by the id the
@@ -212,15 +236,15 @@ answer carries, so a caller can close it."
          (id (backend-create! h '()))
          (created (current-time)))
     (mapping-set! (host-store h) protocol external
-                  (make-mapping (make-session-id id) created created))
-    (list (cons 'session (make-session-id id))
+                  (make-mapping (make-session-id id (default-model-selection)) created created))
+    (list (cons 'session (make-session-id id (default-model-selection)))
           (cons 'previous previous))))
 
 (define (select-model h session-id provider model reasoning)
   "\"All three values are required.\""
   (unless (and provider model reasoning)
     (error "protocol-host: select-model needs a provider, a model and a reasoning effort"))
-  ((backend-op h 'select-model) (session-id-of session-id) provider model reasoning)
+  ((backend-op h 'select-model) (session-id-value session-id) provider model reasoning)
   'selected)
 
 ;;; ---------------------------------------------------------------------------
