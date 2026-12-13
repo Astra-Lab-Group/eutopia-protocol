@@ -12,9 +12,12 @@
 /3/3:  # ACP app › What the bundle is
   en: 90d9199c1f5ef214
   zh: 1c7623b42ef9d7e9
-/4/4:  # ACP app › What the bundle does not decide
+/4/4:  # ACP app › The bundle as a value
+  en: ffdb555daa23a8db
+  zh: 4f830846ae8e02ba
+/5/5:  # ACP app › What the bundle does not decide
   en: e3512a1b6aeff906
   zh: 8bdaa799f15b0915
-/5/5:  # ACP app › What this bundle guarantees
+/6/6:  # ACP app › What this bundle guarantees
   en: c72faab82ebdf755
   zh: 71dc2494571e43df

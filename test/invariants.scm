@@ -309,7 +309,8 @@
     (and (memq 'protocol-host rows)
          (memq 'protocol-acp rows)
          (memq 'access rows)
-         (memq 'surface rows))))
+         (memq 'surface rows)
+         #t)))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Invariant 19 — A bundle is not a role.
