@@ -395,5 +395,40 @@
            #t))))
 
 
+;;; ---------------------------------------------------------------------------
+;;; Events produced while a prompt runs reach the connection as notifications, without an id.
+;;; The deployment binds; the transport writes. Here the "deployment" is the run itself, which is
+;;; the shape a real one takes: the sink is bound before the connection is served.
+;;; ---------------------------------------------------------------------------
+
+(check-that "events produced during a prompt arrive as notifications before the reply"
+  (let* ((out (open-output-string))
+         (notify #f)
+         (run (lambda (task)
+                (when notify (notify (list 'text "Hel")) (notify (list 'text "lo")))
+                '(done)))
+         (in (open-input-string
+              (string-append
+               "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/start\",\"params\":[\"k\"]}\n"
+               "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/prompt\",\"params\":[\"k\",\"task\"]}\n"))))
+    (acp-app-serve run #:in in #:out out
+                   #:bind-events (lambda (thunk)
+                                   (set! notify (acp-notifier out))
+                                   (thunk)))
+    (let* ((text (get-output-string out))
+           (lines (string-split (string-trim-right text (integer->char 10)) (integer->char 10)))
+           (notifications (filter (lambda (l) (string-contains l "session/update")) lines))
+           (replies (filter (lambda (l) (string-contains l "\"id\"")) lines)))
+      (and (= 2 (length notifications))
+           (every (lambda (l) (not (string-contains l "\"id\""))) notifications)
+           (string-contains (car notifications) "Hel")
+           (string-contains (cadr notifications) "lo")
+           ;; The notifications are written while the method is being answered, not before the
+           ;; connection starts: they sit inside the text between the two replies.
+           (< (string-contains text "session/update")
+              (string-contains text "\"id\":2"))
+           #t))))
+
+
 (format #t "~%~a passed, ~a failed~%" passed failed)
 (exit (if (zero? failed) 0 1))
