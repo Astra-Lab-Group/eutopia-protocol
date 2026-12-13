@@ -304,19 +304,14 @@
 ;;; id, because the client does not reply to one."
 ;;; ---------------------------------------------------------------------------
 
-(check-that "a delta on the surface becomes a notification without an id"
-  (let* ((h (fresh-host))
-         (adapter (make-acp-adapter h))
-         (out (open-output-string)))
-    (acp-serve adapter
-               (open-input-string "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/start\",\"params\":[\"k\"]}\n")
-               out
-               #:events (lambda () (list (list 'text "hi"))))
-    (let* ((lines (string-split (string-trim-right (get-output-string out) #\newline) #\newline))
-           (notification (find (lambda (line) (string-contains line "session/update")) lines)))
-      (and notification
-           (not (string-contains notification "\"id\""))
-           (string-contains notification "hi")
+(check-that "a delta becomes a notification, without an id"
+  (let* ((out (open-output-string))
+         (notify (acp-notifier out)))
+    (notify (list 'text "hi"))
+    (let ((line (get-output-string out)))
+      (and (string-contains line "session/update")
+           (not (string-contains line "\"id\""))
+           (string-contains line "hi")
            #t))))
 
 ;;; ---------------------------------------------------------------------------
