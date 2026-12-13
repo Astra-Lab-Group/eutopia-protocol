@@ -43,6 +43,26 @@
 
 ;;; A host in a fresh state. Each test builds its own.
 
+;;; The backend the host is a client of. §What the host needs from a session fixes seven
+;;; operations, so a fake implements those and nothing else.
+(define (make-test-session-backend)
+  (let ((live (make-hash-table))
+        (counter 0))
+    (define (next-id)
+      (set! counter (+ counter 1))
+      (string->symbol (format #f "session-~a" counter)))
+    (list (cons 'open
+                (lambda (selection)
+                  (let ((id (next-id)))
+                    (hash-set! live id (or selection '()))
+                    id)))
+          (cons 'live? (lambda (id) (and (hash-ref live id) #t)))
+          (cons 'prompt (lambda (id content options) (list 'turn id content)))
+          (cons 'cancel (lambda (id) 'cancelled))
+          (cons 'close (lambda (id) 'closed))
+          (cons 'delete (lambda (id) (hash-remove! live id) #t))
+          (cons 'select-model (lambda (id provider model effort) #t)))))
+
 (define (fresh-host)
   (make-protocol-host #:backend (make-test-session-backend)))
 
