@@ -24,6 +24,24 @@ deployment reachable over ACP and nothing else.
 is a property of its own identity, not of the bundle it was assembled from. Two deployments with
 the same bundle may hold different roles.
 
+## The bundle as a value
+
+| Operation | Input | Output |
+|:--|:--|:--|
+| `acp-app-bundle` | — | The bundle |
+| `bundle-rows` | A bundle | Its rows, by the names this document uses |
+| `bundle-without` | A bundle, a row name | The bundle with that row removed |
+| `assemble-bundle!` | A bundle | An assembled instance, or a refusal |
+| `make-instance` | A bundle, a role | An instance |
+| `instance-role`, `instance-bundle` | An instance | Its role, its bundle |
+
+**A capability the bundle declares is a precondition of assembling it.** A bundle without the
+access row refuses to assemble, because a reachable deployment answers the question of who may
+reach it; assembling one without that row would produce an instance that cannot answer.
+
+**A role belongs to the instance, not to the bundle.** Two instances made from one bundle carry
+different roles, and neither changes the bundle.
+
 ## What the bundle does not decide
 
 | Not the bundle's | Whose |
