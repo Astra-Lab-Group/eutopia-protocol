@@ -69,6 +69,14 @@ offered a wire format would be an adapter, which is a different thing.
 | `delete` | A session id | Unspecified |
 | `select-model` | A session id, provider, model, reasoning effort | Unspecified |
 
+**A turn result is a value, not a stream.** It carries the turn's terminal state and arrives
+whole; a token stream is a different value, carried by the data plane, and the host never
+produces one. That distinction is what makes `prompt` a control operation.
+
+**A session summary is a mapping row.** `list-sessions` reports the external key, the internal
+session id, the creation time and the last activity — the fields the mapping holds, because it
+is the mapping being listed, not the session.
+
 **The mapping is the host's; the session is the backend's.** The host stores which external
 key names which session id, asks the backend whether that id is still live, and creates a new
 one when it is not. It never reads the session's own storage, so a backend that kept its
