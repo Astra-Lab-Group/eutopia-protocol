@@ -430,5 +430,16 @@
            #t))))
 
 
+(check-that "the terminating event encodes as one key and its value"
+  (let* ((out (open-output-string))
+         (notify (acp-notifier out)))
+    ;; The terminating event arrives as a dotted pair, (event . done). Encoding it is this
+    ;; layer's job; a writer that took it for an alist entry raised inside the sink, and the
+    ;; model layer reported the whole call as a transport failure.
+    (notify (list (cons 'event 'done)))
+    (and (string-contains (get-output-string out) "\"event\":\"done\"")
+         #t)))
+
+
 (format #t "~%~a passed, ~a failed~%" passed failed)
 (exit (if (zero? failed) 0 1))

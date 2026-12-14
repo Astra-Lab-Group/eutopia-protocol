@@ -63,6 +63,13 @@ does is not."
 (define (wire value)
   (cond ((session-id? value) (symbol->string (session-id-value value)))
         ((turn-result? value) (symbol->string (turn-result-state value)))
+        ;; An event written as a dotted pair — the terminating one is (event . done) — is one key
+        ;; and its value, and a dotted pair is not a list: left alone, the JSON writer reads it
+        ;; as an alist entry and takes its car, which is a symbol, and the exception escapes
+        ;; through the model layer's catch as a transport failure. The pair is the event; the
+        ;; shape is this layer's to decide.
+        ((and (pair? value) (not (list? value)))
+         (list (cons (wire (car value)) (wire (cdr value)))))
         ((and (list? value) (every pair? value))
          (map (lambda (p) (cons (car p) (wire (cdr p)))) value))
         ((list? value) (map wire value))
