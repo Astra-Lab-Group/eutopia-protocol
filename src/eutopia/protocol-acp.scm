@@ -14,6 +14,8 @@
             make-acp-adapter acp-adapter-id
             acp-on-session-start acp-on-prompt acp-on-cancel acp-on-close
             acp-dispatch acp-serve acp-notifier
+            acp-request
+            acp-request-open
             protocol-acp-effect-body))
 
 (define (component-provides) '(eutopia-protocol-acp))
@@ -92,6 +94,54 @@ does is not."
      ((string=? method "session/close") (wire (acp-on-close adapter key)))
      ((string=? method "session/list") (wire (adapter 'list)))
      (else (error "protocol-acp: no such method" method)))))
+
+;;; ---------------------------------------------------------------------------
+;;; session/request — the server asks the client to decide
+;;; ---------------------------------------------------------------------------
+;;;
+;;; protocol.md §Message classes: "`session/request` is a blocking round trip. The server waits
+;;; for the client's answer; that session does not advance meanwhile." The ID is the server's:
+;;; it allocates one, writes a JSON-RPC request with an id and no method reply, and reads one
+;;; line back carrying the same id.
+
+(define (acp-request-open out id kind request)
+  "Write a `session/request` and return the id the client must answer.
+   KIND names what is being decided (`approval` or `question`); REQUEST is the payload
+   the client renders."
+  (display (scm->json-string
+            `(("jsonrpc" . "2.0")
+              ("id" . ,id)
+              ("method" . "session/request")
+              ("params" . (("kind" . ,(symbol->string kind))
+                           ("request" . ,(scm->json-string request))))))
+           out)
+  (newline out)
+  (force-output out)
+  id)
+
+(define (acp-request-read in expected-id)
+  "Read one answer for REQUEST-ID from IN. Returns the option string the client chose, or
+   #f when the line is not an answer to this request."
+  (let ((line (read-line in)))
+    (cond
+     ((eof-object? line) #f)
+     (else
+      (let ((msg (catch #t (lambda () (json-string->scm line)) (lambda (key . args) #f))))
+        (cond
+         ((not (list? msg)) #f)
+         ((not (equal? (assoc-ref msg "id") expected-id)) #f)
+         (else
+          (let ((result (assoc-ref msg "result")))
+            (cond
+             ((string? result) result)
+             ((assoc-ref msg "error") #f)
+             (else #f))))))))))
+
+(define (acp-request id kind request in out)
+  "Send a request and block for its answer (protocol.md §Message classes).
+   Returns the client's option string, or #f when the client did not answer this request."
+  (acp-request-open out id kind request)
+  (acp-request-read in id))
 
 (define (acp-notifier out)
   "The writer a deployment's event sink calls, one notification per event, on OUT.
