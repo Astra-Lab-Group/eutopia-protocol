@@ -9,13 +9,9 @@
   #:use-module (srfi srfi-9)
   #:use-module (eutopia protocol-host)
   #:use-module (eutopia protocol-acp)
-  #:export (component-provides component-version
-            acp-app-bundle bundle-rows bundle-without assemble-bundle!
+  #:export (acp-app-bundle bundle-rows bundle-without assemble-bundle!
             make-instance instance? instance-role instance-bundle
             make-run-backend acp-app-serve))
-
-(define (component-provides) '(eutopia-acp-app))
-(define (component-version) "0.1.0")
 
 (define (acp-app-bundle)
   "The rows, by the names the document uses for them."
