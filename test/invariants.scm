@@ -441,5 +441,37 @@
          #t)))
 
 
+;;; ---------------------------------------------------------------------------
+;;; session/request — the server asks the client to decide (protocol.md §Message classes)
+;;; ---------------------------------------------------------------------------
+
+(check-that "a session/request is written with an id, and the client's answer is read back"
+  (let* ((out (open-output-string))
+         (answer (string-append
+                  "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":\"allow-once\"}\n"))
+         (in (open-input-string answer))
+         (reply (acp-request 7 'approval '((kind . approval) (consequence . "Delete 412 files")) in out))
+         (written (get-output-string out)))
+    ;; the request names the method, carries the server's id, and is not a notification
+    (and (string-contains written "session/request")
+         (string-contains written "\"id\":7")
+         (string-contains written "approval")
+         (equal? reply "allow-once"))))
+
+(check-that "an answer for another id is not taken as the answer to this request"
+  (let* ((out (open-output-string))
+         (in (open-input-string
+              "{\"jsonrpc\":\"2.0\",\"id\":99,\"result\":\"refuse\"}\n"))
+         (reply (acp-request 7 'approval '((kind . approval)) in out)))
+    (eq? reply #f)))
+
+;;; protocol.md §Message classes: "A client that never answers blocks its own session and no
+;;; other." A closed input is no answer, not a hang forever: the read returns #f at eof.
+(check-that "an unanswered request ends at end of input rather than blocking"
+  (let* ((out (open-output-string))
+         (in (open-input-string ""))
+         (reply (acp-request 7 'approval '((kind . approval)) in out)))
+    (eq? reply #f)))
+
 (format #t "~%~a passed, ~a failed~%" passed failed)
 (exit (if (zero? failed) 0 1))

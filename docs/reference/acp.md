@@ -38,12 +38,29 @@ else.
 | `session/cancel` | The session id | The terminal state after the cancel |
 | `session/close` | The session id | The terminal state |
 | `session/list` | — | The session summaries |
+| `session/request` | The kind and the payload | The client's answer (server → client, then back) |
 
 **The server also pushes `session/update` notifications.** They carry no `id`, because the
 client does not reply to one: a notification per text delta the turn produces, and
 one carrying the terminating marker when the turn ends. The transport writes them on the same
 stream as replies, so a client reads one line at a time and tells them apart by the presence of
 an `id`.
+
+**The server also sends `session/request`: a blocking round trip.** It carries an `id`,
+the method `session/request`, and a kind (`approval` or `question`) with the payload the
+client renders. The server waits for the client's answer; that session does not advance
+meanwhile. An answer for another id is not taken as this request's answer, and a closed input
+ends the read rather than hanging.
+
+| Member | Value |
+|:--|:--|
+| `acp-request` | Sends a request and blocks for its answer |
+| `acp-request-open` | Writes the request and returns the id the client answers |
+| `acp-request-read` | Reads one answer for an id from the connection |
+
+**A question is not an approval.** `approval` names an operation and its consequence, and
+the answers are the options `eutopia-approval` offers; `question` asks the human something a
+tool cannot decide. Both travel through the same request, and the kind says which.
 
 **The transport offers the writer; the deployment calls it.** `acp-notifier` takes a
 connection's output and returns the procedure a deployment's event sink calls with one event. The
