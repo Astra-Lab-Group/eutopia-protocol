@@ -363,16 +363,20 @@
 ;;; and closes, over a run the deployment supplies.
 ;;; ---------------------------------------------------------------------------
 
-(check-that "an ACP client opens a session, prompts and closes over one run"
+(check-that "an ACP client opens a session, prompts and closes over one session"
   (let* ((out (open-output-string))
          (tasks '())
-         (run (lambda (task) (set! tasks (cons task tasks)) '(done)))
+         (sessions (list (cons 'open (lambda () 'session-1))
+                         (cons 'prompt (lambda (session text)
+                                         (set! tasks (cons text tasks)) '(concluded "ok")))
+                         (cons 'live? (lambda (session) #t))
+                         (cons 'close (lambda (session) #t))))
          (in (open-input-string
               (string-append
                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/start\",\"params\":[\"client-key\"]}\n"
                "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/prompt\",\"params\":[\"client-key\",\"probe-task\"]}\n"
                "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/close\",\"params\":[\"client-key\"]}\n"))))
-    (acp-app-serve run #:in in #:out out)
+    (acp-app-serve sessions #:in in #:out out)
     (let ((text (get-output-string out)))
       (and (string-contains text "\"id\":1")
            (string-contains text "\"id\":2")
@@ -381,17 +385,25 @@
            (not (string-contains text "\"error\""))
            #t))))
 
-(check-that "a second prompt on a finished run is refused rather than answered"
+;;; "A session answers as many prompts as it is given. A prompt joins the session's own
+;;;  record, so the second prompt continues the conversation the first one began."
+(check-that "a second prompt on the same session is answered, not refused"
   (let* ((out (open-output-string))
-         (run (lambda (task) '(done)))
+         (tasks '())
+         (sessions (list (cons 'open (lambda () 'session-1))
+                         (cons 'prompt (lambda (session text)
+                                         (set! tasks (cons text tasks)) '(concluded "ok")))
+                         (cons 'live? (lambda (session) #t))
+                         (cons 'close (lambda (session) #t))))
          (in (open-input-string
               (string-append
                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/start\",\"params\":[\"k\"]}\n"
                "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/prompt\",\"params\":[\"k\",\"first\"]}\n"
                "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/prompt\",\"params\":[\"k\",\"second\"]}\n"))))
-    (acp-app-serve run #:in in #:out out)
+    (acp-app-serve sessions #:in in #:out out)
     (let ((text (get-output-string out)))
-      (and (string-contains text "closed")
+      (and (equal? (reverse tasks) '("first" "second"))
+           (not (string-contains text "\"error\""))
            #t))))
 
 
@@ -404,14 +416,18 @@
 (check-that "events produced during a prompt arrive as notifications before the reply"
   (let* ((out (open-output-string))
          (notify #f)
-         (run (lambda (task)
-                (when notify (notify (list 'text "Hel")) (notify (list 'text "lo")))
-                '(done)))
+         (sessions (list (cons 'open (lambda () 'session-1))
+                         (cons 'prompt (lambda (session text)
+                                         (when notify (notify (list 'text "Hel"))
+                                               (notify (list 'text "lo")))
+                                         '(concluded "hello")))
+                         (cons 'live? (lambda (session) #t))
+                         (cons 'close (lambda (session) #t))))
          (in (open-input-string
               (string-append
                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/start\",\"params\":[\"k\"]}\n"
                "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/prompt\",\"params\":[\"k\",\"task\"]}\n"))))
-    (acp-app-serve run #:in in #:out out
+    (acp-app-serve sessions #:in in #:out out
                    #:bind-events (lambda (thunk)
                                    (set! notify (acp-notifier out))
                                    (thunk)))

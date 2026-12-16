@@ -8,6 +8,7 @@
   #:use-module (srfi srfi-1)
   #:use-module (srfi srfi-9)
   #:use-module (ice-9 format)
+  #:use-module (eutopia cordis)
   #:export (make-protocol-host host-restart
             ensure-session prompt cancel close-session list-sessions
             delete-session rewind select-model
@@ -18,7 +19,9 @@
             session-id? session-id-value session-model-selection default-model-selection
             model-selection? model-selection-provider model-selection-model model-selection-reasoning
             set-prompt-hook! turn-result? token-stream? turn-result-state
-            component-provides component-version protocol-host-effect-body))
+            component-provides component-version protocol-host-effect-body
+            protocol-host-service
+            make-session-backend-from-source))
 
 ;;; ---------------------------------------------------------------------------
 ;;; The mapping
@@ -286,5 +289,75 @@ answer carries, so a caller can close it."
 (define (component-provides) '(eutopia-protocol-host))
 (define (component-version) "0.1.0")
 
+(define (session-source-of ctx)
+  "The sessions source, read from CTX when it is asked for.
+
+   The program provides it on the root context after the assembly (program.md: a later
+   release may hold a long-running harness behind a protocol surface), so the read is
+   late: an effect body runs before the program's wiring and the source is not there yet."
+  (let ((s (ctx-ref/unchecked ctx 'eutopia-sessions #f)))
+    (unless s
+      (error "protocol-host: no sessions source (eutopia-sessions) on the context"))
+    s))
+
+(define (make-session-backend-from-source ctx)
+  "A session backend over the sessions source in CTX.
+
+   The source has four procedures — open, prompt, live?, close — and a session is whatever
+   its open answered. This wraps them in the seven operations the host expects; cancel,
+   delete and select-model are no-ops, because a source that answers a prompt at once has
+   nothing to cancel and the deployment's model is its configuration."
+  (let ((cells '()) (n 0))
+    (define (fresh-id)
+      (set! n (+ n 1))
+      (string->symbol (string-append "session-" (number->string n))))
+    (define (source) (session-source-of ctx))
+    (define (op name) (cdr (assq name (source))))
+    (define (forget id)
+      (set! cells (filter (lambda (e) (not (eq? (car e) id))) cells)))
+    (list
+     (cons 'open (lambda (selection)
+                   (let ((id (fresh-id)))
+                     (set! cells (cons (cons id ((op 'open))) cells))
+                     id)))
+     (cons 'live? (lambda (id)
+                    (let ((entry (assq id cells)))
+                      (and entry ((op 'live?) (cdr entry)) #t))))
+     (cons 'prompt (lambda (id text options)
+                     (let ((entry (assq id cells)))
+                       (cond ((not entry) 'closed)
+                             ((not ((op 'live?) (cdr entry))) 'closed)
+                             (else
+                              (let ((answer ((op 'prompt) (cdr entry) text)))
+                                (if (and (pair? answer) (eq? (car answer) 'failed))
+                                    'failed 'done)))))))
+     (cons 'cancel (lambda (id) 'unchanged))
+     (cons 'close (lambda (id)
+                    (let ((entry (assq id cells)))
+                      (when entry ((op 'close) (cdr entry)) (forget id)))
+                    'closed))
+     (cons 'delete (lambda (id) (forget id) #t))
+     (cons 'select-model (lambda (id provider model reasoning) #f)))))
+
+(define (protocol-host-service host)
+  "What a consumer of this component may call: the host itself, by the operations it offers."
+  (list 'service
+        (cons 'ensure-session (lambda (protocol external . rest)
+                                (apply ensure-session host protocol external rest)))
+        (cons 'prompt (lambda (session-id . rest) (apply prompt host session-id rest)))
+        (cons 'cancel (lambda (session-id) (cancel host session-id)))
+        (cons 'close (lambda (session-id) (close-session host session-id)))
+        (cons 'list (lambda (protocol . rest) (apply list-sessions host protocol rest)))
+        (cons 'delete (lambda (protocol external) (delete-session host protocol external)))
+        (cons 'select-model (lambda (session-id provider model reasoning)
+                              (select-model host session-id provider model reasoning)))
+        (cons 'host host)))
+
 (define (protocol-host-effect-body ctx config)
-  (error "protocol-host: the effect body needs the session backend a deployment provides"))
+  "The effect body: a host over the sessions source the program provides on the context.
+
+   The backend reads the source late — when a session is asked for — because the effect
+   body runs before the program wires the harness."
+  (let ((host (make-protocol-host #:backend (make-session-backend-from-source ctx))))
+    (ctx-provide ctx 'eutopia-protocol-host (protocol-host-service host))
+    host))

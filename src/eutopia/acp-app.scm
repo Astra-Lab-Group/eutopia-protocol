@@ -11,7 +11,7 @@
   #:use-module (eutopia protocol-acp)
   #:export (acp-app-bundle bundle-rows bundle-without assemble-bundle!
             make-instance instance? instance-role instance-bundle
-            make-run-backend acp-app-serve))
+            make-session-backend acp-app-serve))
 
 (define (acp-app-bundle)
   "The rows, by the names the document uses for them."
@@ -47,56 +47,66 @@ reach it, so a bundle without the access row cannot produce one."
 ;; The process an ACP client starts
 ;; ---------------------------------------------------------------------------
 ;;
-;; protocol-host.md: the host is a client of a session backend and never reads the session store.
-;; This backend's session is one run: the procedure `boot` returns, which answers one task and
-;; carries the record itself. Nothing here knows what a harness is, so this module does not import
-;; one; a deployment supplies the run, and its binding of the event sink, if it has one.
+;; protocol-host.md: the host is a client of a session backend and never reads the session
+;; store. The backend is the harness's session surface: it opens a session, answers a prompt
+;; on it, and closes it. A SESSIONS value is that surface — whatever provides (open),
+;; (prompt session text), (live? session), (close session); a deployment supplies it, and
+;; this module knows nothing about what a harness is.
+;;
+;; A session answers as many prompts as it is given. A prompt joins the session's own record,
+;; so the second prompt continues the conversation the first one began.
 
-(define* (make-run-backend run)
-  "A backend whose session is one run of RUN, a procedure of one task.
+(define* (make-session-backend sessions)
+  "A backend over SESSIONS: a value providing (open), (prompt session text), (live? session)
+   and (close session).
 
-   `open` mints an identifier and holds the run against it; `prompt` runs it and reports the
-   conclusion; a session that has answered is finished, so a second prompt on it is refused rather
-   than answered with something the record never held."
-  (let ((sessions '()) (n 0))
+   `open` mints an identifier and binds the session to it; `prompt` runs a turn on that
+   session and reports what the loop concluded; a session that has been closed is refused."
+  (let ((open (cdr (assq 'open sessions)))
+        (prompt (cdr (assq 'prompt sessions)))
+        (live (cdr (assq 'live? sessions)))
+        (close (cdr (assq 'close sessions)))
+        (cells '()) (n 0))
     (define (fresh-id)
       (set! n (+ n 1))
-      (string->symbol (string-append "run-" (number->string n))))
+      (string->symbol (string-append "session-" (number->string n))))
     (define (forget id)
-      (set! sessions (filter (lambda (e) (not (eq? (car e) id))) sessions)))
+      (set! cells (filter (lambda (e) (not (eq? (car e) id))) cells)))
     (list
      (cons 'open (lambda (selection)
                    (let ((id (fresh-id)))
-                     (set! sessions (cons (cons id 'ready) sessions))
+                     (set! cells (cons (cons id (open)) cells))
                      id)))
-     (cons 'live? (lambda (id) (and (assq id sessions) #t)))
+     (cons 'live? (lambda (id)
+                    (let ((entry (assq id cells)))
+                      (and entry (live (cdr entry)) #t))))
      (cons 'prompt
            (lambda (id text options)
-             (let ((entry (assq id sessions)))
+             (let ((entry (assq id cells)))
                (cond ((not entry) 'closed)
-                     ((eq? (cdr entry) 'done) 'closed)
+                     ((not (live (cdr entry))) 'closed)
                      (else
-                      (let ((answer (run text)))
-                        (set! sessions (cons (cons id 'done)
-                                             (filter (lambda (e) (not (eq? (car e) id))) sessions)))
+                      (let ((answer (prompt (cdr entry) text)))
                         ;; A conclusion is the loop's: what it reports, this backend reports.
                         (if (and (pair? answer) (eq? (car answer) 'failed)) 'failed 'done)))))))
-     ;; A run is synchronous: a cancel would have to arrive while prompt is holding the thread, so
-     ;; nothing is cancelled here. Reporting a cancel that did nothing would be a lie in the record.
+     ;; A turn is synchronous: a cancel would have to arrive while prompt holds the thread.
      (cons 'cancel (lambda (id) 'unchanged))
-     (cons 'close (lambda (id) (forget id) 'closed))
+     (cons 'close (lambda (id)
+                    (let ((entry (assq id cells)))
+                      (when entry (close (cdr entry)) (forget id)))
+                    'closed))
      (cons 'delete (lambda (id) (forget id) #t))
-     ;; The run's model is the deployment's configuration, not something a protocol client selects.
+     ;; The session's model is the deployment's configuration, not something a client selects.
      (cons 'select-model (lambda (id provider model reasoning) #f)))))
 
-(define* (acp-app-serve run #:key (in (current-input-port)) (out (current-output-port))
+(define* (acp-app-serve sessions #:key (in (current-input-port)) (out (current-output-port))
                         (bind-events #f))
-  "Serve one ACP connection over RUN.
+  "Serve one ACP connection over SESSIONS.
 
    BIND-EVENTS, when given, is called with a thunk and must call it inside whatever binding makes
-   a run's events reach this connection — a deployment that shows text as it arrives passes the
-   binding here, so this module stays ignorant of the harness and the harness stays ignorant of
-   the wire."
-  (let* ((host (make-protocol-host #:backend (make-run-backend run)))
+   a session's events reach this connection — a deployment that shows text as it arrives passes
+   the binding here, so this module stays ignorant of the harness and the harness stays ignorant
+   of the wire."
+  (let* ((host (make-protocol-host #:backend (make-session-backend sessions)))
          (serve (lambda () (acp-serve (make-acp-adapter host) in out))))
     (if bind-events (bind-events serve) (serve))))
