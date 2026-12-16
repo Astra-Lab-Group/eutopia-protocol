@@ -9,6 +9,7 @@
   #:use-module (ice-9 format)
   #:use-module (ice-9 rdelim)
   #:use-module (json)
+  #:use-module (eutopia cordis)
   #:use-module (eutopia protocol-host)
   #:export (component-provides component-version
             make-acp-adapter acp-adapter-id
@@ -16,7 +17,8 @@
             acp-dispatch acp-serve acp-notifier
             acp-request
             acp-request-open
-            protocol-acp-effect-body))
+            protocol-acp-effect-body protocol-acp-service
+            acp-serve-connection))
 
 (define (component-provides) '(eutopia-protocol-acp))
 (define (component-version) "0.2.0")
@@ -186,5 +188,30 @@ does is not."
             (force-output out)))
         (loop)))))
 
+(define (protocol-acp-service adapter in out)
+  "What a consumer of this component may call: the adapter over the host, and the connection
+   it serves."
+  (list 'service
+        (cons 'adapter adapter)
+        (cons 'serve (lambda () (acp-serve adapter in out)))
+        (cons 'in in)
+        (cons 'out out)))
+
 (define (protocol-acp-effect-body ctx config)
-  (error "protocol-acp: the effect body needs the host it translates onto"))
+  "The effect body: the ACP adapter over the host on the context.
+
+   The host is read from the context — the protocol host component provides it there — so
+   this component does not build a host of its own."
+  (let ((host-service (ctx-ref/unchecked ctx 'eutopia-protocol-host #f)))
+    (unless host-service
+      (error "protocol-acp: no protocol host on the context"))
+    (let* ((host (let ((p (assq 'host (cdr host-service)))) (and p (cdr p))))
+           (adapter (make-acp-adapter host))
+           (in (current-input-port))
+           (out (current-output-port)))
+      (ctx-provide ctx 'eutopia-protocol-acp (protocol-acp-service adapter in out))
+      adapter)))
+
+(define (acp-serve-connection adapter)
+  "Serve one connection with ADAPTER on the current ports."
+  (acp-serve adapter))
