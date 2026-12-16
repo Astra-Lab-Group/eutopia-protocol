@@ -295,9 +295,9 @@ answer carries, so a caller can close it."
    The program provides it on the root context after the assembly (program.md: a later
    release may hold a long-running harness behind a protocol surface), so the read is
    late: an effect body runs before the program's wiring and the source is not there yet."
-  (let ((s (ctx-ref/unchecked ctx 'eutopia-sessions #f)))
+  (let ((s (ctx-ref/unchecked ctx 'sessions #f)))
     (unless s
-      (error "protocol-host: no sessions source (eutopia-sessions) on the context"))
+      (error "protocol-host: no sessions source on the context"))
     s))
 
 (define (make-session-backend-from-source ctx)

@@ -54,7 +54,7 @@
 关闭后端所拥有的东西，数据面留在那里。接口只有七个操作，不多一个——提供 wire 格式的后端
 是适配器，那是另一回事。
 
-**后端所包裹的来源在 context 上以 `eutopia-sessions` 提供。** 程序在装配之后把它放到那里
+**后端所包裹的来源在 context 上以 `sessions` 提供。** 程序在装配之后把它放到那里
 （见 [Program](https://github.com/Astra-Lab-Group/eutopia/blob/master/docs/reference/program.zh.md)）：
 `open`、`prompt`、`live?` 与 `close`。host 按 key 读它，不 import harness——这正是同一个
 host 能被任意协议所用的原因。

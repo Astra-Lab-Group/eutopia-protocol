@@ -59,7 +59,7 @@ host opens no runtime of its own: it creates, addresses and closes what the back
 the data plane stays there. The interface has seven operations and no more — a backend that
 offered a wire format would be an adapter, which is a different thing.
 
-**The source the backend wraps is on the context as `eutopia-sessions`.** The program
+**The source the backend wraps is on the context as `sessions`.** The program
 provides it there after the assembly (see
 [Program](https://github.com/Astra-Lab-Group/eutopia/blob/master/docs/reference/program.md)):
 `open`, `prompt`, `live?` and `close`. The host reads it by key and does not import the
