@@ -21,7 +21,7 @@
             set-prompt-hook! turn-result? token-stream? turn-result-state
             component-provides component-version protocol-host-effect-body
             protocol-host-service
-            make-session-backend-from-source))
+            make-session-backend-from-source new-store store-load-once!))
 
 ;;; ---------------------------------------------------------------------------
 ;;; The mapping
@@ -41,18 +41,37 @@
 (define (mapping-key protocol external)
   (cons protocol external))
 
-(define (new-store)
-  (make-hash-table))
+;; A store is a hash table, and optionally the file it is written to: the host owns one
+;; durable mapping, and "a restart restores it without an upstream format" (protocol-host.md).
+;; With a path, every write is flushed and a fresh store on the same path starts from the
+;; file — which is what a restart is.
+;;
+;; `path` may be a string or a thunk: the effect body runs before the program has provided
+;; its home, so a path that comes from the context is read when it is first needed.
+
+(define (new-store . fields)
+  (let* ((p (let ((f (and (pair? fields) (car fields)))) (and f (cdr (assq 'path f)))))
+         (h (make-hash-table)))
+    (vector 'store h p #f)))   ; table, path, loaded?
+
+(define (store-hash s) (vector-ref s 1))
+(define (store-path s)
+  (let ((p (vector-ref s 2)))
+    (if (procedure? p) (p) p)))
 
 (define (mapping-ref store protocol external)
-  (hash-ref store (mapping-key protocol external)))
+  (store-load-once! store)
+  (hash-ref (store-hash store) (mapping-key protocol external)))
 
 (define (mapping-set! store protocol external row)
-  (hash-set! store (mapping-key protocol external) row)
+  (store-load-once! store)
+  (hash-set! (store-hash store) (mapping-key protocol external) row)
+  (store-flush! store)
   row)
 
 (define (mapping-drop! store protocol external)
-  (hash-remove! store (mapping-key protocol external)))
+  (hash-remove! (store-hash store) (mapping-key protocol external))
+  (store-flush! store))
 
 (define-record-type <model-selection>
   (make-model-selection provider model reasoning)
@@ -73,8 +92,70 @@
 
 (define (session-id-of id) (session-id-value id))
 
+(define (row->data protocol external row)
+  "One mapping row as data: what `write` keeps and `read` restores."
+  (let ((sid (mapping-internal row)))
+    (list protocol external
+          (session-id-value sid)
+          (let ((sel (session-model-selection sid)))
+            (list (model-selection-provider sel)
+                  (model-selection-model sel)
+                  (model-selection-reasoning sel)))
+          (mapping-created row)
+          (mapping-activity row))))
+
+(define (store-flush! s)
+  "Write the table to the store's path, whole: an old file or a new one, never half."
+  (let ((p (store-path s)))
+    (when p
+      (let ((rows (hash-map->list (lambda (k v) (row->data (car k) (cdr k) v))
+                                  (store-hash s))))
+        (let ((dir (dirname p)))
+          (unless (file-exists? dir)
+            (catch #t (lambda () (mkdir dir #o700)) (lambda (k . a) #f))))
+        (let ((tmp (string-append p ".tmp")))
+          (call-with-output-file tmp
+            (lambda (port) (write rows port) (newline port) (force-output port)))
+          (rename-file tmp p))))))
+
+
 ;;; A turn result is a value, and a token stream is a different value. The distinction is the
 ;;; contract's, so it is made of types rather than of a field that could be forgotten.
+(define (store-load-once! s)
+  "Load the file into the table the first time the path is known, then never again.
+
+   Each row is data, not a record: (protocol external value selection created activity) —
+   a record does not survive `write`, and what is restored has to be a value the host can
+   use, not a printed one."
+  (unless (vector-ref s 3)
+    (let ((p (store-path s)))
+      (when (and p (file-exists? p))
+        (catch #t
+          (lambda ()
+            (let* ((port (open-input-file p))
+                   (doc (read port)))
+              (close-port port)
+              (for-each
+               (lambda (row)
+                 (let* ((protocol (list-ref row 0))
+                        (external (list-ref row 1))
+                        (value (list-ref row 2))
+                        (sel (list-ref row 3))
+                        (created (list-ref row 4))
+                        (activity (list-ref row 5))
+                        (sid (make-session-id value
+                                              (if (pair? sel)
+                                                  (make-model-selection (list-ref sel 0)
+                                                                        (list-ref sel 1)
+                                                                        (list-ref sel 2))
+                                                  (default-model-selection)))))
+                   (hash-set! (store-hash s) (cons protocol external)
+                              (make-mapping sid created activity))))
+               doc)))
+          (lambda (k . a) #f))))
+    (when (store-path s) (vector-set! s 3 #t))))
+
+
 (define-record-type <turn-result>
   (make-turn-result state content)
   turn-result?
@@ -209,14 +290,15 @@ answered: a control operation returns a value, never a stream."
 
 (define (list-sessions h protocol . all)
   "\"The caller's own protocol by default.\" A session summary is a mapping row."
+  (store-load-once! (host-store h))
   (let ((want-all (if (null? all) #f (car all))))
-    (let loop ((keys (hash-map->list (lambda (k v) k) (host-store h)))
+    (let loop ((keys (hash-map->list (lambda (k v) k) (store-hash (host-store h))))
                (out '()))
       (cond ((null? keys) (reverse out))
             ((and (not want-all) (not (eq? (car (car keys)) protocol)))
              (loop (cdr keys) out))
             (else
-             (let* ((row (hash-ref (host-store h) (car keys)))
+             (let* ((row (hash-ref (store-hash (host-store h)) (car keys)))
                     (entry (list (cons 'protocol (car (car keys)))
                                  (cons 'external (cdr (car keys)))
                                  (cons 'internal (mapping-internal row))
@@ -295,9 +377,9 @@ answer carries, so a caller can close it."
    The program provides it on the root context after the assembly (program.md: a later
    release may hold a long-running harness behind a protocol surface), so the read is
    late: an effect body runs before the program's wiring and the source is not there yet."
-  (let ((s (ctx-ref/unchecked ctx 'eutopia-sessions #f)))
+  (let ((s (ctx-ref/unchecked ctx 'sessions #f)))
     (unless s
-      (error "protocol-host: no sessions source (eutopia-sessions) on the context"))
+      (error "protocol-host: no sessions source on the context"))
     s))
 
 (define (make-session-backend-from-source ctx)
@@ -357,7 +439,15 @@ answer carries, so a caller can close it."
   "The effect body: a host over the sessions source the program provides on the context.
 
    The backend reads the source late — when a session is asked for — because the effect
-   body runs before the program wires the harness."
-  (let ((host (make-protocol-host #:backend (make-session-backend-from-source ctx))))
+   body runs before the program wires the harness.
+
+   The mapping is a STORE with a path under the deployment's home, when the program puts
+   one there: \"a restart restores it without an upstream format\" (protocol-host.md)."
+  (let* ((store (new-store (list (cons 'path
+                                       (lambda ()
+                                         (let ((home (ctx-ref/unchecked ctx 'eutopia-home #f)))
+                                           (and home (string-append home "/mapping.scm"))))))))
+         (host (make-protocol-host #:backend (make-session-backend-from-source ctx)
+                                   #:store store)))
     (ctx-provide ctx 'eutopia-protocol-host (protocol-host-service host))
     host))

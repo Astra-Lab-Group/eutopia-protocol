@@ -48,6 +48,11 @@ for the same code path.
 touching an upstream format, so a protocol's own session representation is never the place a
 harness fact is stored.
 
+**On disk the mapping is a file under the deployment's home**, `mapping.scm`, when the
+deployment has a home (see [Program](https://github.com/Astra-Lab-Group/eutopia/blob/master/docs/reference/program.md)
+§Where a deployment's data lives): every write is flushed and a fresh host on the same file
+starts from it. Without a file it is a store in memory, which a restart does not keep.
+
 **A resume does not inherit a model.** An upstream that resumes a session carries no model
 selection, so the host supplies the composition's default. A session created through the host
 carries the model it was created with.
@@ -59,7 +64,7 @@ host opens no runtime of its own: it creates, addresses and closes what the back
 the data plane stays there. The interface has seven operations and no more — a backend that
 offered a wire format would be an adapter, which is a different thing.
 
-**The source the backend wraps is on the context as `eutopia-sessions`.** The program
+**The source the backend wraps is on the context as `sessions`.** The program
 provides it there after the assembly (see
 [Program](https://github.com/Astra-Lab-Group/eutopia/blob/master/docs/reference/program.md)):
 `open`, `prompt`, `live?` and `close`. The host reads it by key and does not import the
