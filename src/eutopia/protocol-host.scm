@@ -369,7 +369,7 @@ answer carries, so a caller can close it."
 ;;; ---------------------------------------------------------------------------
 
 (define (component-provides) '(eutopia-protocol-host))
-(define (component-version) "0.1.0")
+(define (component-version) "0.2.0")
 
 (define (session-source-of ctx)
   "The sessions source, read from CTX when it is asked for.

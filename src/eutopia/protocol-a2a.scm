@@ -12,7 +12,7 @@
             protocol-a2a-service))
 
 (define (component-provides) '(eutopia-protocol-a2a))
-(define (component-version) "0.1.0")
+(define (component-version) "0.2.0")
 
 (define (a2a-adapter-id) 'a2a)
 
