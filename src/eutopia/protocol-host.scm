@@ -385,10 +385,11 @@ answer carries, so a caller can close it."
 (define (make-session-backend-from-source ctx)
   "A session backend over the sessions source in CTX.
 
-   The source has four procedures — open, prompt, live?, close — and a session is whatever
-   its open answered. This wraps them in the seven operations the host expects; cancel,
-   delete and select-model are no-ops, because a source that answers a prompt at once has
-   nothing to cancel and the deployment's model is its configuration."
+   The source has five procedures — open, prompt, live?, close, resume. A session is
+   whatever its open answered; an id this backend has not seen (a restart restored the
+   mapping, not the cells) is resumed from the source, which loads the record the earlier
+   process wrote. The seven operations the host expects; cancel, delete and select-model
+   are no-ops."
   (let ((cells '()) (n 0))
     (define (fresh-id)
       (set! n (+ n 1))
@@ -397,20 +398,29 @@ answer carries, so a caller can close it."
     (define (op name) (cdr (assq name (source))))
     (define (forget id)
       (set! cells (filter (lambda (e) (not (eq? (car e) id))) cells)))
+    (define (session-of id)
+      "The session for ID: the cell, or the source's resume of the record it wrote."
+      (let ((entry (assq id cells)))
+        (or (and entry (cdr entry))
+            (let ((resumed (catch #t
+                             (lambda () ((op 'resume) id))
+                             (lambda (k . a) #f))))
+              (when resumed (set! cells (cons (cons id resumed) cells)))
+              resumed))))
     (list
      (cons 'open (lambda (selection)
                    (let ((id (fresh-id)))
                      (set! cells (cons (cons id ((op 'open))) cells))
                      id)))
      (cons 'live? (lambda (id)
-                    (let ((entry (assq id cells)))
-                      (and entry ((op 'live?) (cdr entry)) #t))))
+                    (let ((s (session-of id)))
+                      (and s ((op 'live?) s) #t))))
      (cons 'prompt (lambda (id text options)
-                     (let ((entry (assq id cells)))
-                       (cond ((not entry) 'closed)
-                             ((not ((op 'live?) (cdr entry))) 'closed)
+                     (let ((s (session-of id)))
+                       (cond ((not s) 'closed)
+                             ((not ((op 'live?) s)) 'closed)
                              (else
-                              (let ((answer ((op 'prompt) (cdr entry) text)))
+                              (let ((answer ((op 'prompt) s text)))
                                 (if (and (pair? answer) (eq? (car answer) 'failed))
                                     'failed 'done)))))))
      (cons 'cancel (lambda (id) 'unchanged))
