@@ -893,6 +893,22 @@
            #t))))
 
 
+(check-that "a text delta is a message update carrying seq and a messageId"
+  (let* ((out (open-output-string))
+         (h (fresh-host))
+         (serving (direct-serving-of h (open-input-string "") out))
+         (notify (direct-notifier serving 'session-1)))
+    (notify '(text "Hel"))
+    (notify '(text "lo"))
+    (let ((text (get-output-string out)))
+      (and (if (string-contains text "\"method\":\"session/update\"") #t #f)
+           (if (string-contains text "\"kind\":\"message\"") #t #f)
+           (if (string-contains text "\"delta\":true") #t #f)
+           (if (string-contains text "\"seq\":1") #t #f)
+           (if (string-contains text "\"seq\":2") #t #f)
+           #t))))
+
+
 
 (format #t "~%~a passed, ~a failed~%" passed failed)
 (exit (if (zero? failed) 0 1))

@@ -18,7 +18,7 @@
   #:export (component-provides component-version
             make-direct-serving
             direct-dispatch direct-serve
-            direct-write-update direct-write-request
+            direct-write-update direct-write-request direct-notifier
             protocol-direct-effect-body protocol-direct-service))
 
 (define (component-provides) '(eutopia-protocol-direct))
@@ -89,23 +89,59 @@
   "The session ids this connection is attached to (() until it attaches)."
   (or (serving-attached0 serving) '()))
 
+(define (seq-table serving)
+  "The (session-id . next) table; () until something is written."
+  (or (serving-seq serving) '()))
+
 (define (next-seq! serving session-id)
-  (let* ((p (assq session-id (serving-seq serving)))
+  (let* ((table (seq-table serving))
+         (p (assq session-id table))
          (n (and p (cdr p))))
     (if n
         (begin (set-cdr! p (+ n 1)) (+ n 1))
-        (begin (set-serving-seq! serving
-                                 (cons (cons session-id 1) (serving-seq serving)))
+        (begin (set-serving-seq! serving (cons (cons session-id 1) table))
                1))))
 
-(define (wire-update serving event)
-  "One event as a named object with `seq` (protocol.md §Updates)."
-  (let* ((kind (car event))
-         (payload (cdr event)))
-    (append (list (cons "seq" 0) (cons "kind" (symbol->string kind)))
-            (if (and (pair? payload) (list? payload))
-                (wire payload)
-                '()))))
+(define message-counter 0)
+(define (next-message-id!)
+  (set! message-counter (+ message-counter 1))
+  (string-append "m" (number->string message-counter)))
+
+(define (event-kind event)
+  "The event's kind: an alist with an `event` key, or a plain list whose head is the kind."
+  (cond ((not (pair? event)) #f)
+        ((and (list? event) (every pair? event))
+         (let ((p (assq 'event event))) (and p (cdr p))))
+        (else (car event))))
+
+(define (event-body event)
+  "The event's payload: the cdr of a plain list, or the alist without its `event` key."
+  (cond ((and (list? event) (every pair? event))
+         (filter (lambda (p) (not (eq? (car p) 'event))) event))
+        ((pair? event) (cdr event))
+        (else '())))
+
+(define (wire-update serving event message-id)
+  "One event as a named object with `seq` (protocol.md §Updates). A text delta is a
+`message` with `delta: true` and a `messageId`; anything else is named by its event kind."
+  (let* ((kind (event-kind event))
+         (body (event-body event))
+         (named (cond
+                 ((eq? kind 'text)
+                  (list (cons "kind" "message")
+                        (cons "role" "assistant")
+                        (cons "text" (if (pair? body) (car body) ""))
+                        (cons "messageId" message-id)
+                        (cons "delta" #t)))
+                 (else
+                  (append (list (cons "kind" (symbol->string (or kind 'event))))
+                          (if (and (pair? body) (list? body) (every pair? body))
+                              (wire body)
+                              (list (cons "value" (wire (if (pair? body)
+                                                            (if (pair? (cdr body)) body (car body))
+                                                            "")))))))))
+         (named (if (assq "seq" named) named (cons (cons "seq" 0) named))))
+    named))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Methods
@@ -202,8 +238,9 @@
 (define (direct-write-update serving session-id event)
   "One event as a `session/update` notification on this connection's output, with `seq`."
   (let* ((n (next-seq! serving session-id))
-         (frame (wire-update serving event)))
-    (set-car! (assq "seq" frame) (cons "seq" n))
+         (frame (wire-update serving event (next-message-id!)))
+         (frame (cons (cons "seq" n)
+                      (filter (lambda (p) (not (equal? (car p) "seq"))) frame))))
     (display (scm->json-string
               `(("jsonrpc" . "2.0")
                 ("method" . "session/update")
@@ -211,6 +248,12 @@
              (serving-out serving))
     (newline (serving-out serving))
     (force-output (serving-out serving))))
+
+(define (direct-notifier serving session-id)
+  "The writer a deployment's event sink calls for SESSION-ID: one session/update per event.
+A notification carries no id: the client does not reply to one."
+  (lambda (event)
+    (direct-write-update serving session-id event)))
 
 (define (direct-reply serving method params id)
   "The JSON-RPC frame answering one method call: its result, or an error when the host
@@ -273,6 +316,7 @@ refused or raised."
           (cons 'serve (lambda () (direct-serve serving in out)))
           (cons 'write-update (lambda (session-id event)
                                 (direct-write-update serving session-id event)))
+          (cons 'notifier (lambda (session-id) (direct-notifier serving session-id)))
           (cons 'in in)
           (cons 'out out))))
 
