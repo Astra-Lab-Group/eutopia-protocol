@@ -689,7 +689,13 @@ default is used."
                        (if (and s (memq 'rewind (map car (source))))
                            ((op 'rewind) s at text)
                            (error "protocol-host: the session source has no rewind")))))
-     (cons 'models (lambda () '())))))
+     (cons 'models (lambda ()
+                     ;; protocol.md §Models: the source the program provides carries the
+                     ;; deployment's model list (its `models` config entry); a source that
+                     ;; does not is a deployment that offers none.
+                     (if (memq 'models (map car (source)))
+                         (catch #t (lambda () ((op 'models))) (lambda (k . a) '()))
+                         '()))))))
 
 (define (protocol-host-service host)
   "What a consumer of this component may call: the host itself, by the operations it offers."
