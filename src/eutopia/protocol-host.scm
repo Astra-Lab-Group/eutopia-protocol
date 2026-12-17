@@ -8,6 +8,7 @@
   #:use-module (srfi srfi-1)
   #:use-module (srfi srfi-9)
   #:use-module (ice-9 format)
+  #:use-module (ice-9 threads)
   #:use-module (eutopia cordis)
   #:export (make-protocol-host host-restart
             ensure-session prompt cancel close-session list-sessions
@@ -20,6 +21,10 @@
             model-selection? model-selection-provider model-selection-model model-selection-reasoning
             set-prompt-hook! turn-result? token-stream? turn-result-state
             host-claim host-release! host-claim-of host-claim-refusal?
+            make-connections connections?
+            connections-attach! connections-detach! connections-attached
+            connections-request connections-settle!
+            host-attach! host-detach! host-attached host-request host-settle!
             host-claim-refusal-session host-claim-refusal-holder host-claim-refusal-since
             host-claim-refusal-message
             component-provides component-version protocol-host-effect-body
@@ -178,8 +183,94 @@
 ;;; The host
 ;;; ---------------------------------------------------------------------------
 
+;;; ---------------------------------------------------------------------------
+;;; Attached connections and the request round trip (session-ownership.md)
+;;; ---------------------------------------------------------------------------
+;;;
+;;; "A `session/request` the host sent to the attached connections may be answered by any of
+;;; them that was sent it." Who is attached is a property of the session, not of any wire
+;;; format, so it lives here beside the claims: the host admits a turn, so the host knows
+;;; which connections are watching it. A wire component translates its protocol into these
+;;; calls and owns only the encoding.
+;;;
+;;; An attached connection is a record the wire owns; the host treats it as opaque and asks it
+;;; to WRITE a request (a procedure of `(id kind payload)`) and to settle an id->answer map.
+
+(define-record-type <connections>
+  (%make-connections table pending next-id)
+  connections?
+  (table connections-table)          ; session-id -> list of (id writer)
+  (pending connections-pending)      ; request-id -> pending record
+  (next-id connections-next-id set-connections-next-id!))
+
+(define-record-type <pending>
+  (%make-pending mutex condvar answer remaining)
+  pending?
+  (mutex pending-mutex)
+  (condvar pending-condvar)
+  (answer pending-answer set-pending-answer!)
+  (remaining pending-remaining set-pending-remaining!))
+
+(define (make-connections)
+  "A fresh attach table and request map."
+  (%make-connections (make-hash-table) (make-hash-table) 0))
+
+(define (connections-attach! c session-id connection)
+  "Register CONNECTION (a pair whose car is its id, its cdr the writer) on SESSION-ID."
+  (hash-set! (connections-table c) session-id
+             (cons connection (or (hash-ref (connections-table c) session-id) '()))))
+
+(define (connections-detach! c session-id connection-id)
+  "A connection that ended is no longer attached."
+  (let ((now (remove (lambda (x) (eq? (car x) connection-id))
+                     (or (hash-ref (connections-table c) session-id) '()))))
+    (if (null? now)
+        (hash-remove! (connections-table c) session-id)
+        (hash-set! (connections-table c) session-id now))))
+
+(define (connections-attached c session-id)
+  "The connections attached to SESSION-ID now."
+  (or (hash-ref (connections-table c) session-id) '()))
+
+(define (connections-settle! c id answer)
+  "An answer (or a decline, ANSWER = #f) for request ID from one recipient. The first non-#f
+answer wins; when every recipient declined, the request is settled as unanswered."
+  (let ((p (hash-ref (connections-pending c) id)))
+    (when p
+      (with-mutex (pending-mutex p)
+        (cond
+         ((pending-answer p) #t)
+         (answer (set-pending-answer! p answer))
+         (else (set-pending-remaining! p (- (pending-remaining p) 1))))
+        (when (or (pending-answer p) (<= (pending-remaining p) 0))
+          (signal-condition-variable (pending-condvar p)))
+        #t))))
+
+(define (connections-request c session-id kind payload write!)
+  "Send a request to every connection attached to SESSION-ID and wait for the first answer.
+
+   WRITE! is the wire's own: (write! id kind payload connection). The host owns who is
+   attached and the round trip; what a frame looks like is the wire's. Answers #f when every
+   recipient declined or disconnected — the request is not re-sent to a connection that
+   attaches later."
+  (let* ((recipients (connections-attached c session-id))
+         (id (string-append "req-" (number->string (+ 1 (connections-next-id c))))))
+    (set-connections-next-id! c (+ 1 (connections-next-id c)))
+    (if (null? recipients)
+        #f
+        (let ((p (%make-pending (make-mutex) (make-condition-variable) #f (length recipients))))
+          (hash-set! (connections-pending c) id p)
+          (for-each (lambda (conn) (write! id kind payload conn)) recipients)
+          (with-mutex (pending-mutex p)
+            (let loop ()
+              (unless (or (pending-answer p) (<= (pending-remaining p) 0))
+                (wait-condition-variable (pending-condvar p) (pending-mutex p))
+                (loop))))
+          (hash-remove! (connections-pending c) id)
+          (pending-answer p)))))
+
 (define-record-type <host>
-  (%make-host store backend adapters clients hook claims)
+  (%make-host store backend adapters clients hook claims attachments)
   host?
   (store host-store)
   (backend host-backend)
@@ -188,7 +279,10 @@
   (hook host-prompt-hook set-host-prompt-hook!)
   ;; The session claims: (session-id . holder) pairs, runtime state only — not part of any
   ;; record, gone when the connection that holds one ends (session-ownership.md).
-  (claims host-claims set-host-claims!))
+  (claims host-claims set-host-claims!)
+  ;; Who is attached to each session, and the requests waiting on an answer
+  ;; (session-ownership.md: the host owns the claims and the request round trip).
+  (attachments host-attachments))
 
 (define (set-prompt-hook! h hook)
   "Replace what `prompt` does, so a caller can observe which path a cancel takes. It is not a
@@ -202,7 +296,7 @@ place to implement a prompt."
 twice, which is what a restart is."
   (unless backend
     (error "protocol-host: a host needs a session backend"))
-  (%make-host store backend '() '() #f '()))
+  (%make-host store backend '() '() #f '() (make-connections)))
 
 ;;; "The host performs no protocol's work": it holds no wire-format state at all, and says so
 ;;; with an empty list rather than by leaving the question unanswered.
@@ -210,7 +304,29 @@ twice, which is what a restart is."
 
 (define (host-restart h)
   "The same mapping, a fresh host. Nothing upstream is touched."
-  (%make-host (host-store h) (host-backend h) '() '() (host-prompt-hook h) '()))
+  (%make-host (host-store h) (host-backend h) '() '() (host-prompt-hook h) '() (make-connections)))
+
+(define (host-attach! h session-id connection)
+  "Attach a connection to a session (session-ownership.md: attaching is not writing)."
+  (connections-attach! (host-attachments h) session-id connection)
+  session-id)
+
+(define (host-detach! h session-id connection-id)
+  "Detach a connection that ended."
+  (connections-detach! (host-attachments h) session-id connection-id)
+  session-id)
+
+(define (host-attached h session-id)
+  "Who is attached to SESSION-ID now."
+  (connections-attached (host-attachments h) session-id))
+
+(define (host-request h session-id kind payload write!)
+  "Ask every attached connection and wait for the first answer, or #f."
+  (connections-request (host-attachments h) session-id kind payload write!))
+
+(define (host-settle! h id answer)
+  "Settle a pending request with an answer from one recipient."
+  (connections-settle! (host-attachments h) id answer))
 
 ;;; The backend is a list of (operation . procedure), the shape every surface of this harness
 ;;; uses. Asking for an operation it does not carry is a construction failure rather than a
