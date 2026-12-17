@@ -230,7 +230,7 @@
                 ("id" . ,id)
                 ("method" . "session/request")
                 ("params" . (("kind" . ,(symbol->string kind))
-                             ("request" . ,(scm->json-string payload))))))
+                             ("request" . ,(scm->json-string (host-wire-payload payload)))))))
              out)
     (newline out)
     (force-output out)))

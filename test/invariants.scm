@@ -909,6 +909,72 @@
            #t))))
 
 
+;;; ---------------------------------------------------------------------------
+;;; host-answerer — the bridge between the components that ask a human and the wire
+;;; ---------------------------------------------------------------------------
+;;;
+;;; approval.md: `approval-await` takes an answerer — a procedure of a request answering
+;;; allow-once / allow-always / refuse, or absent. ask-user.md: `ask-once` takes one answering
+;;; an answer, skipped, timed-out, or no-answer. Both are the same round trip: a
+;;; session/request to every attached connection.
+
+(check-that "host-answerer asks the attached connections and answers the option as a symbol"
+  (let* ((h (fresh-host))
+         (a (open-output-string))
+         (b (open-output-string)))
+    (host-attach! h 'session-1 (list 1 a))
+    (host-attach! h 'session-1 (list 2 b))
+    (let* ((answerer (host-answerer h 'session-1 hub-write!))
+           (box (list 'pending)))
+      (call-with-new-thread
+       (lambda ()
+         (set-car! box (answerer (list (cons 'operation 'run-command)
+                                       (cons 'consequence "Delete 412 files")
+                                       (cons 'options '(allow-once allow-always refuse)))))))
+      (let ((id-a (wait-for-id a 200))
+            (id-b (wait-for-id b 200)))
+        (and id-a id-b
+             (equal? id-a id-b)
+             (begin (settle-later h a "allow-once")
+                    (let loop ((n 0))
+                      (cond ((not (eq? (car box) 'pending)) (eq? (car box) 'allow-once))
+                            ((> n 200) #f)
+                            (else (usleep 20000) (loop (+ n 1)))))))))))
+
+(check-that "host-answerer answers absent for an approval nobody answered"
+  (let* ((h (fresh-host)))
+    (host-attach! h 'session-2 (list 1 (open-output-string)))
+    (let* ((answerer (host-answerer h 'session-2 hub-write!))
+           (box (list 'pending)))
+      (call-with-new-thread
+       (lambda ()
+         (set-car! box (answerer (list (cons 'operation 'run-command)
+                                       (cons 'consequence "x"))))))
+      (usleep 100000)
+      ;; settle as a decline: every recipient declined settles the request as unanswered
+      (host-settle! h "req-1" #f)
+      (let loop ((n 0))
+        (cond ((not (eq? (car box) 'pending)) (eq? (car box) 'absent))
+              ((> n 200) #f)
+              (else (usleep 20000) (loop (+ n 1))))))))
+
+(check-that "host-answerer answers timed-out for a question nobody answered"
+  (let* ((h (fresh-host)))
+    (host-attach! h 'session-3 (list 1 (open-output-string)))
+    (let* ((answerer (host-answerer h 'session-3 hub-write!))
+           (box (list 'pending)))
+      (call-with-new-thread
+       (lambda ()
+         (set-car! box (answerer (list (cons 'question "which file?")
+                                       (cons 'choices '("a" "b")))))))
+      (usleep 100000)
+      (host-settle! h "req-1" #f)
+      (let loop ((n 0))
+        (cond ((not (eq? (car box) 'pending)) (eq? (car box) 'timed-out))
+              ((> n 200) #f)
+              (else (usleep 20000) (loop (+ n 1))))))))
+
+
 
 (format #t "~%~a passed, ~a failed~%" passed failed)
 (exit (if (zero? failed) 0 1))
