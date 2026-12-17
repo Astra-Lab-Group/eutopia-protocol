@@ -30,19 +30,38 @@
    that already holds one passes it through, so resolving twice cannot create a second session."
   (if (session-id? key) key (ensure-session host 'acp key)))
 
-(define (make-acp-adapter host)
+(define connection-counter 0)
+(define (next-connection-id)
+  "A fresh holder name for one served connection."
+  (set! connection-counter (+ connection-counter 1))
+  connection-counter)
+
+(define (make-acp-adapter host . options)
   "The adapter as the host needs it: a procedure of an operation and its arguments, every one
 of which is a host operation. What an ACP byte means is this module's to say; what a session
-does is not."
-  (lambda (operation . args)
-    (case operation
-      ((id) 'acp)
-      ((session-start) (apply ensure-session host 'acp args))
-      ((prompt) (apply prompt host (as-session host (car args)) (cdr args)))
-      ((cancel) (cancel host (as-session host (car args))))
-      ((close) (close-session host (as-session host (car args))))
-      ((list) (list-sessions host 'acp))
-      (else (error "protocol-acp: not an ACP operation" operation)))))
+does is not.
+
+   HOLDER names the connection this adapter serves, when one is given: a prompt or a cancel
+   is a write on the session, and the host admits one writer per turn (session-ownership.md).
+   Two connections served by this process hold two different HOLDER values, so the second is
+   refused with the holder named rather than admitted."
+  (let* ((named (let ((p (and (pair? options) (assq 'holder (car options)))))
+                  (and p (cdr p))))
+         ;; One adapter serves one connection. Without a holder named by the deployment, the
+         ;; connection itself is the holder — a fresh one per adapter, so two adapters are
+         ;; two writers rather than one.
+         (holder (or named (string->symbol (format #f "acp-connection-~a" (next-connection-id))))))
+    (lambda (operation . args)
+      (case operation
+        ((id) 'acp)
+        ((session-start) (apply ensure-session host 'acp args))
+        ((prompt) (apply prompt host (as-session host (car args))
+                         (append (cdr args) (if holder (list (list (cons 'holder holder))) '()))))
+        ((cancel) (cancel host (as-session host (car args))
+                          (if holder (list (cons 'holder holder)) '())))
+        ((close) (close-session host (as-session host (car args))))
+        ((list) (list-sessions host 'acp))
+        (else (error "protocol-acp: not an ACP operation" operation))))))
 
 (define (acp-on-session-start adapter key)
   (adapter 'session-start key))
@@ -67,6 +86,14 @@ does is not."
 (define (wire value)
   (cond ((session-id? value) (symbol->string (session-id-value value)))
         ((turn-result? value) (symbol->string (turn-result-state value)))
+        ((host-claim-refusal? value)
+         ;; A refusal is machine-readable: the client branches on `session-not-owned` rather
+         ;; than parsing a sentence (session-ownership.md §The claim, and what a refusal says).
+         (list (cons "reason" "session-not-owned")
+               (cons "session" (symbol->string (host-claim-refusal-session value)))
+               (cons "holder" (symbol->string (host-claim-refusal-holder value)))
+               (cons "since" (host-claim-refusal-since value))
+               (cons "message" (host-claim-refusal-message value))))
         ;; An event written as a dotted pair — the terminating one is (event . done) — is one key
         ;; and its value, and a dotted pair is not a list: left alone, the JSON writer reads it
         ;; as an alist entry and takes its car, which is a symbol, and the exception escapes
@@ -177,8 +204,16 @@ does is not."
                  (reply
                   (catch #t
                     (lambda ()
-                      `(("jsonrpc" . "2.0") ("id" . ,id)
-                        ("result" . ,(acp-dispatch adapter method (or params '())))))
+                      (let ((value (acp-dispatch adapter method (or params '()))))
+                        (if (and (pair? value) (assoc-ref value "reason"))
+                            ;; The refusal is a JSON-RPC error so a client cannot mistake it
+                            ;; for a turn that ran.
+                            `(("jsonrpc" . "2.0") ("id" . ,id)
+                              ("error" . (("code" . -32001)
+                                          ("message" . ,(assoc-ref value "message"))
+                                          ("data" . ,value))))
+                            `(("jsonrpc" . "2.0") ("id" . ,id)
+                              ("result" . ,value)))))
                     (lambda (key . args)
                       `(("jsonrpc" . "2.0") ("id" . ,id)
                         ("error" . (("code" . -32603)
