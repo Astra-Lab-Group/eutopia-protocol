@@ -74,6 +74,12 @@ wire without changing what it says.
 **The reply carries no token stream.** A method answers with its result or with a JSON-RPC
 error; tokens travel on the turn's own stream, which this transport does not carry.
 
+**A connection is a writer, not the session's owner.** Each connection's adapter holds its
+own name, so a prompt or a cancel from a second connection while another connection's turn
+is running is refused — as a JSON-RPC error carrying `session-not-owned` and the holder's
+name in `data` — rather than admitted (session-ownership.md). A client branches on that
+code; it does not parse the sentence.
+
 ## What the adapter supplies
 
 | Member | Value |

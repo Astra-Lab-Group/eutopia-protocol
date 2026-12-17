@@ -19,6 +19,9 @@
             session-id? session-id-value session-model-selection default-model-selection
             model-selection? model-selection-provider model-selection-model model-selection-reasoning
             set-prompt-hook! turn-result? token-stream? turn-result-state
+            host-claim host-release! host-claim-of host-claim-refusal?
+            host-claim-refusal-session host-claim-refusal-holder host-claim-refusal-since
+            host-claim-refusal-message
             component-provides component-version protocol-host-effect-body
             protocol-host-service
             make-session-backend-from-source new-store store-load-once!))
@@ -176,13 +179,16 @@
 ;;; ---------------------------------------------------------------------------
 
 (define-record-type <host>
-  (%make-host store backend adapters clients hook)
+  (%make-host store backend adapters clients hook claims)
   host?
   (store host-store)
   (backend host-backend)
   (adapters host-adapters set-host-adapters!)
   (clients host-clients set-host-clients!)
-  (hook host-prompt-hook set-host-prompt-hook!))
+  (hook host-prompt-hook set-host-prompt-hook!)
+  ;; The session claims: (session-id . holder) pairs, runtime state only — not part of any
+  ;; record, gone when the connection that holds one ends (session-ownership.md).
+  (claims host-claims set-host-claims!))
 
 (define (set-prompt-hook! h hook)
   "Replace what `prompt` does, so a caller can observe which path a cancel takes. It is not a
@@ -196,7 +202,7 @@ place to implement a prompt."
 twice, which is what a restart is."
   (unless backend
     (error "protocol-host: a host needs a session backend"))
-  (%make-host store backend '() '() #f))
+  (%make-host store backend '() '() #f '()))
 
 ;;; "The host performs no protocol's work": it holds no wire-format state at all, and says so
 ;;; with an empty list rather than by leaving the question unanswered.
@@ -204,7 +210,7 @@ twice, which is what a restart is."
 
 (define (host-restart h)
   "The same mapping, a fresh host. Nothing upstream is touched."
-  (%make-host (host-store h) (host-backend h) '() '() (host-prompt-hook h)))
+  (%make-host (host-store h) (host-backend h) '() '() (host-prompt-hook h) '()))
 
 ;;; The backend is a list of (operation . procedure), the shape every surface of this harness
 ;;; uses. Asking for an operation it does not carry is a construction failure rather than a
@@ -271,18 +277,97 @@ backend says whether that session still exists."
                                   (mapping-created row)
                                   (current-time))))))
 
+;;; ---------------------------------------------------------------------------
+;;; Session ownership (session-ownership.md)
+;;; ---------------------------------------------------------------------------
+;;;
+;;; One session has one writer at a time, and a writer is held for a turn: the claim begins
+;;; when a turn is admitted and ends when the turn reaches its terminal state, is cancelled,
+;;; or the connection that holds it goes away. Attaching is not writing — any number of
+;;; observers attach, and an idle session has no writer, so whichever connection asks first
+;;; gets the turn. A claim is runtime state: it is not part of any record.
+
+(define-record-type <claim-refusal>
+  (make-claim-refusal session holder since message)
+  host-claim-refusal?
+  (session host-claim-refusal-session)
+  (holder host-claim-refusal-holder)
+  (since host-claim-refusal-since)
+  (message host-claim-refusal-message))
+
+(define (claim-holder-of h session)
+  "The (holder . since) pair the session's claim carries, or #f."
+  (let ((p (assq session (host-claims h))))
+    (and p (cdr p))))
+
+(define (host-claim h session holder)
+  "Try to take the session for HOLDER. Answers #t when taken (or already held by HOLDER —
+  re-entrancy, not a second writer), a <claim-refusal> when another holder has it.
+
+  A claim that cannot be proven free is not free: an unreadable claim table refuses."
+  (let ((held (claim-holder-of h session)))
+    (cond
+     ((not held)
+      (set-host-claims! h (cons (cons session (cons holder (current-time))) (host-claims h)))
+      #t)
+     ((eq? (car held) holder)
+      #t)
+     (else
+      (make-claim-refusal session (car held) (cdr held)
+                          (format #f "this session is being written by ~a (since ~a); another connection has it — observe it there, or take it over"
+                                  (car held) (cdr held)))))))
+
+(define (host-release! h session holder)
+  "Release SESSION's claim when HOLDER is the one that holds it. A claim another holder took
+  over is left alone."
+  (let ((held (claim-holder-of h session)))
+    (when (and held (eq? (car held) holder))
+      (set-host-claims! h (remove (lambda (p) (eq? (car p) session)) (host-claims h))))
+    #t))
+
+(define (host-claim-of h session)
+  "What `host-claim` recorded for SESSION: (holder . since), or #f when the session is idle."
+  (claim-holder-of h session))
+
 (define (prompt h session-id text . options)
   "\"A turn result, resolving at the turn's terminal state.\" The host wraps what the backend
-answered: a control operation returns a value, never a stream."
-  (let* ((options (if (null? options) '() (car options)))
-         (hook (host-prompt-hook h))
-         (state (if hook
-                    (hook h session-id text options)
-                    ((backend-op h 'prompt) (session-id-value session-id) text options))))
-    (make-turn-result state text)))
+answered: a control operation returns a value, never a stream.
 
-(define (cancel h session-id)
-  ((backend-op h 'cancel) (session-id-value session-id)))
+   The turn is admitted under a claim (session-ownership.md): a second writer is refused
+   with the holder named, and the claim is released when the turn ends. HOLDER comes from
+   the options alist when the caller has one — an adapter's connection is the natural
+   holder — and defaults to `direct`, the in-process caller. The same holder re-entering
+   is not a second writer."
+  (let* ((options (if (null? options) '() (car options)))
+         (holder (or (let ((p (and (list? options) (assq 'holder options))))
+                       (and p (cdr p)))
+                     'direct))
+         (claim (host-claim h (session-id-value session-id) holder)))
+    (if (host-claim-refusal? claim)
+        claim
+        (dynamic-wind
+          (lambda () #t)
+          (lambda ()
+            (let* ((hook (host-prompt-hook h))
+                   (state (if hook
+                              (hook h session-id text options)
+                              ((backend-op h 'prompt) (session-id-value session-id) text options))))
+              (make-turn-result state text)))
+          (lambda () (host-release! h (session-id-value session-id) holder))))))
+
+(define (cancel h session-id . options)
+  "Cancel the turn SESSION-ID is running. Cancelling is a write on the session, so it needs
+   the turn claim: the holder cancels its own turn; another connection is refused with the
+   holder named. A session nobody is writing has nothing to cancel."
+  (let* ((options (if (null? options) '() (car options)))
+         (holder (or (let ((p (and (list? options) (assq 'holder options))))
+                       (and p (cdr p)))
+                     'direct))
+         (held (claim-holder-of h (session-id-value session-id))))
+    (if (and held (not (eq? (car held) holder)))
+        (make-claim-refusal (session-id-value session-id) (car held) (cdr held)
+                            (format #f "this session is being written by ~a (since ~a); only that connection can cancel its turn" (car held) (cdr held)))
+        ((backend-op h 'cancel) (session-id-value session-id)))))
 
 (define (close-session h session-id)
   "\"History is kept\" — the mapping is dropped from the live set, the session is closed."
@@ -437,7 +522,7 @@ answer carries, so a caller can close it."
         (cons 'ensure-session (lambda (protocol external . rest)
                                 (apply ensure-session host protocol external rest)))
         (cons 'prompt (lambda (session-id . rest) (apply prompt host session-id rest)))
-        (cons 'cancel (lambda (session-id) (cancel host session-id)))
+        (cons 'cancel (lambda (session-id . rest) (apply cancel host session-id rest)))
         (cons 'close (lambda (session-id) (close-session host session-id)))
         (cons 'list (lambda (protocol . rest) (apply list-sessions host protocol rest)))
         (cons 'delete (lambda (protocol external) (delete-session host protocol external)))

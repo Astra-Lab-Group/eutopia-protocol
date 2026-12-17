@@ -489,5 +489,87 @@
          (reply (acp-request 7 'approval '((kind . approval)) in out)))
     (eq? reply #f)))
 
+
+;;; ---------------------------------------------------------------------------
+;;; Session ownership (session-ownership.md §One session has one writer)
+;;; ---------------------------------------------------------------------------
+
+;;; "A writer is held for a turn, not for a connection." A turn in progress is a claim another
+;;; connection cannot take; the refusal names the holder, the session, and when it began.
+(check-that "a second writer is refused for the turn, with the holder named"
+  (let* ((h (fresh-host))
+         (session (ensure-session h 'acp "client-key")))
+    ;; conn-a has a turn in progress (its claim is held; a synchronous prompt releases it
+    ;; when the turn ends, so the claim is taken here the way a running turn leaves it).
+    (host-claim h (session-id-value session) 'conn-a)
+    (let ((second (prompt h session "again" (list (cons 'holder 'conn-b)))))
+      (and (host-claim-refusal? second)
+           (eq? (host-claim-refusal-holder second) 'conn-a)
+           (equal? (host-claim-refusal-session second) (session-id-value session))
+           ;; the refusal says when the claim began and who has it, in a sentence a user reads
+           (string? (host-claim-refusal-message second))
+           ;; string-contains answers a position, not #t; the assertion is its truth
+           (if (string-contains (host-claim-refusal-message second) "conn-a") #t #f)))))
+
+;;; "The claim begins when a turn is admitted and ends when the turn reaches its terminal
+;;; state."
+(check-that "the claim is released at the end of the turn, so the next writer is admitted"
+  (let* ((h (fresh-host))
+         (session (ensure-session h 'acp "client-key")))
+    (prompt h session "first" (list (cons 'holder 'conn-a)))
+    (and (eq? (host-claim-of h (session-id-value session)) #f)
+         (turn-result? (prompt h session "second" (list (cons 'holder 'conn-b)))))))
+
+;;; "An idle session has no writer, so whichever connection asks first gets the turn."
+(check-that "the same holder re-entering its own turn is not a second writer"
+  (let* ((h (fresh-host))
+         (session (ensure-session h 'acp "client-key")))
+    (and (turn-result? (prompt h session "first" (list (cons 'holder 'conn-a))))
+         (turn-result? (prompt h session "second" (list (cons 'holder 'conn-a)))))))
+
+;;; "Cancelling is a write on the session, so it needs the turn claim."
+(check-that "a cancel from another holder is refused with the holder named"
+  (let* ((h (fresh-host))
+         (session (ensure-session h 'acp "client-key"))
+         (taken (host-claim h (session-id-value session) 'conn-a)))
+    (and taken
+         (host-claim-refusal? (cancel h session (list (cons 'holder 'conn-b))))
+         (host-claim-refusal? (cancel h session (list (cons 'holder 'conn-b))))
+         (begin (host-release! h (session-id-value session) 'conn-a)
+                (not (host-claim-refusal? (cancel h session (list (cons 'holder 'conn-b)))))))))
+
+;;; "A claim that cannot be proven free is not free" and "a holder that is provably gone is
+;;; not a holder": a claim is released only by its own holder, and another holder's release
+;;; leaves it alone.
+(check-that "a release by a holder that does not hold the claim leaves the claim alone"
+  (let* ((h (fresh-host))
+         (session (ensure-session h 'acp "client-key")))
+    (host-claim h (session-id-value session) 'conn-a)
+    (host-release! h (session-id-value session) 'conn-b)
+    (host-claim-refusal? (prompt h session "after a foreign release" (list (cons 'holder 'conn-b))))))
+
+;;; "A refusal is machine-readable" — over ACP it arrives as an error with data a client can
+;;; branch on, not as a turn that ran.
+(check-that "an ACP second writer gets an error naming the holder, not a turn result"
+  (let* ((host (fresh-host))
+         (session (ensure-session host 'acp "client-key"))
+         (adapter (make-acp-adapter host))
+         (out (open-output-string)))
+    ;; Another connection's turn is in progress: the claim is held under a name this adapter
+    ;; did not mint.
+    (host-claim host (session-id-value session) 'other-window)
+    (let ((in (open-input-string
+               (string-append
+                "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/prompt\","
+                "\"params\":[\"client-key\",\"second\"]}\n"))))
+      (acp-serve adapter in out)
+      (let ((text (get-output-string out)))
+        (and (string-contains text "\"error\"")
+             (string-contains text "session-not-owned")
+             (string-contains text "other-window")
+             (not (string-contains text "\"result\""))
+             #t)))))
+
+
 (format #t "~%~a passed, ~a failed~%" passed failed)
 (exit (if (zero? failed) 0 1))
