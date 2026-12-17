@@ -31,6 +31,7 @@ they speak different protocols rather than competing for the same one.
 | [ACP](docs/reference/acp.md) | How a client drives a session, and what the adapter supplies |
 | [A2A](docs/reference/a2a.md) | How another agent reaches this one, and what the adapter supplies |
 | [ACP app](docs/reference/acp-app.md) | The bundle that makes one deployment reachable |
+| [Session ownership](docs/reference/session-ownership.md) | Who may observe and who may write when several connections are attached |
 
 ## Ground
 
@@ -78,6 +79,7 @@ AGPL-3.0-or-later. See [LICENSE](LICENSE).
 | [ACP](docs/reference/acp.zh.md) | 一个客户端如何驱动一个会话，以及适配器提供什么 |
 | [A2A](docs/reference/a2a.zh.md) | 另一个智能体如何抵达这一个，以及适配器提供什么 |
 | [ACP 应用](docs/reference/acp-app.zh.md) | 使一个部署可被抵达的组合包 |
+| [会话归属](docs/reference/session-ownership.zh.md) | 多个连接附着时，谁能观察、谁能写 |
 
 ## 许可
 

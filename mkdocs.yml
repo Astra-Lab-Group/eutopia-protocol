@@ -25,6 +25,8 @@ nav:
       - A2A (中文): reference/a2a.zh.md
       - ACP app: reference/acp-app.md
       - ACP app (中文): reference/acp-app.zh.md
+      - Session ownership: reference/session-ownership.md
+      - Session ownership (中文): reference/session-ownership.zh.md
 
 markdown_extensions:
   - admonition
