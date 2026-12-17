@@ -1,0 +1,23 @@
+# Bilingual-pair consistency record for input-modes.md.
+# Keyed by heading POSITION (1-based ordinals), because a translated
+# heading does not share a slug. The trailing comment names the English
+# section, for a reader. Re-record with:
+#   python3 scripts/verify-pairing.py --write
+/1:  # Input modes
+  en: ed124f3991e01d49
+  zh: d377def6652abdee
+/2/2:  # Input modes › Scope
+  en: ab090a49b79d06f4
+  zh: 2de4a04f4835fb8c
+/3/3:  # Input modes › What a mode answers
+  en: 0968503a0b05921d
+  zh: 4bbbc888124dad8b
+/4/4:  # Input modes › What a mode is not
+  en: c47bfdfe4b842782
+  zh: f64eadfd7c3f5688
+/5/5:  # Input modes › What this does not cover
+  en: cff756cc2de592d0
+  zh: 98705f641f57f05a
+/6/6:  # Input modes › The contract in one sentence
+  en: 376506e4c7197601
+  zh: 4a6f368965f87779
