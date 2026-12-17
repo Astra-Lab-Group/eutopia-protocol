@@ -6,8 +6,10 @@
 
 (define-module (eutopia protocol-acp)
   #:use-module (srfi srfi-1)
+  #:use-module (srfi srfi-9)
   #:use-module (ice-9 format)
   #:use-module (ice-9 rdelim)
+  #:use-module (ice-9 threads)
   #:use-module (json)
   #:use-module (eutopia cordis)
   #:use-module (eutopia protocol-host)
@@ -17,11 +19,13 @@
             acp-dispatch acp-serve acp-notifier
             acp-request
             acp-request-open
+            make-acp-hub hub-attach! hub-detach! hub-attached hub-request
+            acp-settle-answer
             protocol-acp-effect-body protocol-acp-service
             acp-serve-connection))
 
 (define (component-provides) '(eutopia-protocol-acp))
-(define (component-version) "0.4.0")
+(define (component-version) "0.5.0")
 
 (define (acp-adapter-id) 'acp)
 
@@ -172,6 +176,131 @@ does is not.
   (acp-request-open out id kind request)
   (acp-request-read in id))
 
+;;; ---------------------------------------------------------------------------
+;;; Attached connections, and a request several of them may answer
+;;; ---------------------------------------------------------------------------
+;;;
+;;; session-ownership.md: a `session/request` the host sent to the attached connections may be
+;;; answered by any of them that was sent it; a connection that cannot show the request
+;;; declines rather than answering; a request every recipient declined, or whose recipients
+;;; all disconnected, is settled as unanswered — and it is not re-sent to a connection that
+;;; attached later.
+;;;
+;;; A hub is what one process has attached. `acp-serve` registers its connection on it when it
+;;; is given one; the reader of each connection settles answers by id, so asking several
+;;; connections at once needs no second reader on any connection's stream.
+
+(define-record-type <acp-hub>
+  (%make-acp-hub connections pending next-id mutex)
+  acp-hub?
+  (connections hub-connections)
+  (pending hub-pending)
+  (next-id hub-next-id set-hub-next-id!)
+  (mutex hub-mutex))
+
+(define-record-type <pending>
+  (%make-pending mutex condvar)
+  pending?
+  (mutex pending-mutex)
+  (condvar pending-condvar)
+  ;; answer: #f until one arrives; remaining: recipients that have not yet declined
+  (answer pending-answer set-pending-answer!)
+  (remaining pending-remaining set-pending-remaining!))
+
+(define (make-acp-hub)
+  "The connections a process has attached, and the requests waiting for an answer."
+  (%make-acp-hub (make-hash-table) (make-hash-table) 0 (make-mutex)))
+
+(define (hub-attach! hub session-id connection)
+  "Register CONNECTION as attached to SESSION-ID. A connection is (id writer): WRITER is the
+   port its frames are written to and its reader settles answers by id."
+  (with-mutex (hub-mutex hub)
+    (hash-set! (hub-connections hub) session-id
+               (cons connection (or (hash-ref (hub-connections hub) session-id) '())))))
+
+(define (hub-detach! hub session-id connection)
+  "A connection that ended is no longer attached."
+  (with-mutex (hub-mutex hub)
+    (let ((now (remove (lambda (c) (eq? (car c) (car connection)))
+                       (or (hash-ref (hub-connections hub) session-id) '()))))
+      (if (null? now)
+          (hash-remove! (hub-connections hub) session-id)
+          (hash-set! (hub-connections hub) session-id now)))))
+
+(define (hub-attached hub session-id)
+  "The connections attached to SESSION-ID now."
+  (with-mutex (hub-mutex hub)
+    (or (hash-ref (hub-connections hub) session-id) '())))
+
+(define (hub-next-request-id! hub)
+  (with-mutex (hub-mutex hub)
+    (set-hub-next-id! hub (+ 1 (hub-next-id hub)))
+    (hub-next-id hub)))
+
+(define (hub-settle! hub id answer)
+  "An answer (or a decline, ANSWER = #f) for request ID from one recipient. The first non-#f
+   answer wins; when every recipient has declined, the request is settled as unanswered."
+  (let ((p (hash-ref (hub-pending hub) id)))
+    (when p
+      (with-mutex (pending-mutex p)
+        (cond
+         ((pending-answer p) #t)               ; already answered: this one is late
+         (answer (set-pending-answer! p answer))
+         (else (set-pending-remaining! p (- (pending-remaining p) 1))))
+        (when (or (pending-answer p) (<= (pending-remaining p) 0))
+          (signal-condition-variable (pending-condvar p)))
+        #t))))
+
+(define (hub-request hub session-id kind payload)
+  "Send a `session/request` to every connection attached to SESSION-ID and wait for the first
+   answer. Answers #f when every recipient declined or disconnected — the request is not
+   re-sent to a connection that attaches later."
+  (let* ((recipients (hub-attached hub session-id))
+         (id (string-append "srq-" (number->string (hub-next-request-id! hub)))))
+    (if (null? recipients)
+        #f
+        (let ((p (%make-pending (make-mutex) (make-condition-variable))))
+          (set-pending-answer! p #f)
+          (set-pending-remaining! p (length recipients))
+          (hash-set! (hub-pending hub) id p)
+          ;; Every recipient is sent the frame: the request is shown on each attached surface
+          ;; at once, and whichever answers first settles it.
+          (for-each
+           (lambda (connection)
+             (let ((writer (cadr connection)))
+               (display (scm->json-string
+                         `(("jsonrpc" . "2.0")
+                           ("id" . ,id)
+                           ("method" . "session/request")
+                           ("params" . (("kind" . ,(symbol->string kind))
+                                        ("request" . ,(scm->json-string payload))))))
+                        writer)
+               (newline writer)
+               (force-output writer)))
+           recipients)
+          (with-mutex (pending-mutex p)
+            (let loop ()
+              (unless (or (pending-answer p) (<= (pending-remaining p) 0))
+                (wait-condition-variable (pending-condvar p) (pending-mutex p))
+                (loop))))
+          (hash-remove! (hub-pending hub) id)
+          (pending-answer p)))))
+
+;;; A message on the wire that carries an id and no method is an answer to a request the
+;;; server sent (protocol.md §Message classes). It settles the pending request and is not
+;;; dispatched as a method.
+
+(define (acp-settle-answer hub msg)
+  "When MSG is an answer to a pending request, settle it and answer #t."
+  (let ((id (and (list? msg) (assoc-ref msg "id")))
+        (method (and (list? msg) (assoc-ref msg "method"))))
+    (and (not method) id
+         (let ((p (hash-ref (hub-pending hub) (if (string? id) id (number->string id)))))
+           (and p
+                (begin (hub-settle! hub (if (string? id) id (number->string id))
+                                    (assoc-ref msg "result"))
+                       #t))))))
+
 (define (acp-notifier out)
   "The writer a deployment's event sink calls, one notification per event, on OUT.
 
@@ -185,43 +314,72 @@ does is not.
     (newline out)
     (force-output out)))
 
-(define* (acp-serve adapter #:optional (in (current-input-port)) (out (current-output-port)))
+(define (acp-reply-frame adapter method params id)
+  "The JSON-RPC frame answering one method call: its result, or an error when the host
+   refused or raised."
+  (catch #t
+    (lambda ()
+      (let ((value (acp-dispatch adapter method (or params '()))))
+        (if (and (pair? value) (assoc-ref value "reason"))
+            ;; The refusal is a JSON-RPC error so a client cannot mistake it for a turn
+            ;; that ran.
+            (list (cons "jsonrpc" "2.0") (cons "id" id)
+                  (cons "error" (list (cons "code" -32001)
+                                      (cons "message" (assoc-ref value "message"))
+                                      (cons "data" value))))
+            (list (cons "jsonrpc" "2.0") (cons "id" id) (cons "result" value)))))
+    (lambda (key . args)
+      (list (cons "jsonrpc" "2.0") (cons "id" id)
+            (cons "error" (list (cons "code" -32603)
+                                (cons "message" (format #f "~a: ~a" key args))))))))
+
+(define* (acp-serve adapter #:optional (in (current-input-port)) (out (current-output-port))
+                         #:key hub)
   "Serve one connection: read a message and answer it, until the input ends.
 
    What the surface produced does not arrive here. A deployment binds its sink to
    `acp-notifier` on this connection's output, so notifications are written while the method
-   that produced them still runs, by the one writer the connection has."
-  (let loop ()
+   that produced them still runs, by the one writer the connection has.
+
+   HUB, when given, is what this connection attaches to. A session start registers this
+   connection on it, so a request the server sends reaches every attached connection; a frame
+   this reader sees carrying an id and no method settles a pending request and is not
+   dispatched as a method. Attaching is not writing — session-ownership.md."
+  (define cid (next-connection-id))
+  (define (answer? request)
+    (and hub (list? request) (assoc-ref request "id")
+         (not (assoc-ref request "method"))
+         (acp-settle-answer hub request)))
+  (define (attach! method params)
+    ;; A session start attaches this connection to the session it names.
+    (when (and hub method (string=? method "session/start"))
+      (let ((sid (catch #t
+                   (lambda () (acp-dispatch adapter method (or params '())))
+                   (lambda (k . a) #f))))
+        (and sid (session-id? sid)
+             (begin (hub-attach! hub (session-id-value sid) (list cid out))
+                    (session-id-value sid))))))
+  (let loop ((attached #f))
     (let ((line (read-line in)))
-      (unless (eof-object? line)
+      (cond
+       ((eof-object? line)
+        (when (and hub attached) (hub-detach! hub attached (list cid out))))
+       (else
         (unless (string-null? (string-trim-both line))
           (let* ((request (catch #t
                             (lambda () (json-string->scm line))
                             (lambda (key . args) #f)))
                  (id (and (list? request) (assoc-ref request "id")))
                  (method (and (list? request) (assoc-ref request "method")))
-                 (params (and (list? request) (assoc-ref request "params")))
-                 (reply
-                  (catch #t
-                    (lambda ()
-                      (let ((value (acp-dispatch adapter method (or params '()))))
-                        (if (and (pair? value) (assoc-ref value "reason"))
-                            ;; The refusal is a JSON-RPC error so a client cannot mistake it
-                            ;; for a turn that ran.
-                            `(("jsonrpc" . "2.0") ("id" . ,id)
-                              ("error" . (("code" . -32001)
-                                          ("message" . ,(assoc-ref value "message"))
-                                          ("data" . ,value))))
-                            `(("jsonrpc" . "2.0") ("id" . ,id)
-                              ("result" . ,value)))))
-                    (lambda (key . args)
-                      `(("jsonrpc" . "2.0") ("id" . ,id)
-                        ("error" . (("code" . -32603)
-                                    ("message" . ,(format #f "~a: ~a" key args)))))))))
-            (display (scm->json-string reply) out)
-            (newline out)
-            (force-output out)))
-        (loop)))))
+                 (params (and (list? request) (assoc-ref request "params"))))
+            (unless (answer? request)
+              (let ((reply (acp-reply-frame adapter method params id)))
+                (display (scm->json-string reply) out)
+                (newline out)
+                (force-output out))
+              (let ((sid (attach! method params)))
+                (loop (or sid attached))))))
+        (loop attached))))))
 
 (define (protocol-acp-service adapter in out)
   "What a consumer of this component may call: the adapter over the host, the connection it
