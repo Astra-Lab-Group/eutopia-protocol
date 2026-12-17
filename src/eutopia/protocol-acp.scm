@@ -307,6 +307,8 @@ does is not.
         (cons 'adapter adapter)
         (cons 'serve (lambda () (acp-serve adapter in out)))
         (cons 'notifier (lambda () (acp-notifier out)))
+        (cons 'write-request (lambda (id kind payload conn)
+                               (acp-write-request id kind payload (cadr conn))))
         (cons 'in in)
         (cons 'out out)))
 

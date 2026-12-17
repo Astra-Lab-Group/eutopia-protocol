@@ -25,7 +25,7 @@
             connections-attach! connections-detach! connections-attached
             connections-request connections-settle!
             host-attach! host-detach! host-attached host-request host-settle!
-            host-answerer host-wire-payload
+            host-answerer host-wire-payload current-turn-session
             host-claim-refusal-session host-claim-refusal-holder host-claim-refusal-since
             host-claim-refusal-message
             component-provides component-version protocol-host-effect-body
@@ -343,8 +343,13 @@ how it is written, and this is the one conversion between the two."
         ((list? value) (list->vector (map host-wire-payload value)))
         (else value)))
 
+;; The session whose turn is running, bound while the backend prompt call is in progress.
+;; A component that asks a human (approval, ask-user) is called from inside that turn, so the
+;; answerer can resolve the session without being told it.
+(define current-turn-session (make-parameter #f))
+
 (define (host-answerer h session-id write!)
-  "An answerer over the session's attached connections, for the components that ask a human.
+  "An answerer over a session's attached connections, for the components that ask a human.
 
    eutopia-approval's `approval-await` takes an answerer — a procedure of one request answering
    allow-once / allow-always / refuse, or absent. eutopia-tool-ask-user's `ask-once` takes one
@@ -353,17 +358,24 @@ how it is written, and this is the one conversion between the two."
    (session-ownership.md). This is the bridge — the host owns the connections, so the host
    hands the customer the procedure that asks them.
 
+   Called with no arguments it is a question; called with a request it is an approval when the
+   request names an operation. SESSION-ID #f means the session whose turn is running:
+   `prompt` binds `current-turn-session` around the backend call, so one answerer serves every
+   session the deployment opens.
+
    WRITE! is the wire's: (write! id kind payload connection). An approval answers with the
    option key (a string on the wire) as a symbol; nobody answering is `absent`, which
    approval-await turns into a refusal by absence (approval.md). A question answers what the
    surface said, `skipped` when it skipped, `timed-out` when nobody took it."
-  (lambda (request)
-    (let* ((approval? (and (pair? request) (assq 'operation request)))
+  (lambda args
+    (let* ((request (and (pair? args) (car args)))
+           (approval? (and (pair? request) (pair? (assq 'operation request))))
+           (sid (or session-id (current-turn-session)))
            (kind (if approval? 'approval 'question))
-           (answer (host-request h session-id kind request write!)))
+           (answer (and sid (host-request h sid kind request write!))))
       (cond
        ((not answer) (if approval? 'absent 'timed-out))
-       ((string? answer) (string->symbol answer))
+       (approval? (if (string? answer) (string->symbol answer) answer))
        (else answer)))))
 
 (define (host-settle! h id answer)
@@ -507,9 +519,10 @@ answered: a control operation returns a value, never a stream.
           (lambda () #t)
           (lambda ()
             (let* ((hook (host-prompt-hook h))
-                   (state (if hook
-                              (hook h session-id text options)
-                              ((backend-op h 'prompt) (session-id-value session-id) text options))))
+                   (state (parameterize ((current-turn-session (session-id-value session-id)))
+                            (if hook
+                                (hook h session-id text options)
+                                ((backend-op h 'prompt) (session-id-value session-id) text options)))))
               (make-turn-result state text)))
           (lambda () (host-release! h (session-id-value session-id) holder))))))
 
