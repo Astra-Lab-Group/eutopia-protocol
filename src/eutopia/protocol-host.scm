@@ -501,11 +501,18 @@ answer carries, so a caller can close it."
                     (let ((s (session-of id)))
                       (and s ((op 'live?) s) #t))))
      (cons 'prompt (lambda (id text options)
-                     (let ((s (session-of id)))
+                     (let* ((s (session-of id))
+                            ;; input-modes.md: a mode travels with the message. A backend
+                            ;; that takes one gets it; one that does not takes text alone.
+                            (mode (let ((p (and (list? options) (assq 'mode options))))
+                                    (and p (cdr p))))
+                            (rest (if (and mode (memq 'mode (map car (source))))
+                                      (list (list (cons 'mode mode)))
+                                      '())))
                        (cond ((not s) 'closed)
                              ((not ((op 'live?) s)) 'closed)
                              (else
-                              (let ((answer ((op 'prompt) s text)))
+                              (let ((answer (apply (op 'prompt) s text rest)))
                                 (if (and (pair? answer) (eq? (car answer) 'failed))
                                     'failed 'done)))))))
      (cons 'cancel (lambda (id) 'unchanged))

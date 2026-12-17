@@ -59,8 +59,19 @@ does is not.
       (case operation
         ((id) 'acp)
         ((session-start) (apply ensure-session host 'acp args))
-        ((prompt) (apply prompt host (as-session host (car args))
-                         (append (cdr args) (if holder (list (list (cons 'holder holder))) '()))))
+        ((prompt)
+         ;; ARGS is (session text) or (session text options): the options the caller sent
+         ;; (a `mode`, input-modes.md) are merged with this connection's holder, in one
+         ;; alist. The holder always wins a name clash: it is this connection's, not a
+         ;; client's to claim.
+         (let* ((session (as-session host (car args)))
+                (text (cadr args))
+                (given (if (and (pair? (cddr args)) (list? (caddr args)))
+                           (caddr args)
+                           '()))
+                (options (cons (cons 'holder holder)
+                               (remove (lambda (p) (eq? (car p) 'holder)) given))))
+           (prompt host session text options)))
         ((cancel) (cancel host (as-session host (car args))
                           (if holder (list (cons 'holder holder)) '())))
         ((close) (close-session host (as-session host (car args))))
@@ -70,8 +81,10 @@ does is not.
 (define (acp-on-session-start adapter key)
   (adapter 'session-start key))
 
-(define (acp-on-prompt adapter session text)
-  (adapter 'prompt session text))
+(define (acp-on-prompt adapter session text . rest)
+  (if (and (pair? rest) (car rest))
+      (adapter 'prompt session text (list (cons 'mode (string->symbol (car rest)))))
+      (adapter 'prompt session text)))
 
 (define (acp-on-cancel adapter session)
   (adapter 'cancel session))
@@ -119,10 +132,15 @@ does is not.
                        ((list? params) params)
                        (else '())))
          (key (if (pair? params) (car params) #f))
-         (text (if (and (pair? params) (pair? (cdr params))) (cadr params) "")))
+         (text (if (and (pair? params) (pair? (cdr params))) (cadr params) ""))
+         ;; The mode is the third positional when the client sends one (input-modes.md):
+         ;; absent means the ordinary `queue`.
+         (mode (if (and (pair? params) (pair? (cdr params)) (pair? (cddr params)))
+                   (caddr params)
+                   #f)))
     (cond
      ((string=? method "session/start") (wire (acp-on-session-start adapter key)))
-     ((string=? method "session/prompt") (wire (acp-on-prompt adapter key text)))
+     ((string=? method "session/prompt") (wire (acp-on-prompt adapter key text mode)))
      ((string=? method "session/cancel") (wire (acp-on-cancel adapter key)))
      ((string=? method "session/close") (wire (acp-on-close adapter key)))
      ((string=? method "session/list") (wire (adapter 'list)))
