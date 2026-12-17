@@ -670,7 +670,26 @@ default is used."
                       (when entry ((op 'close) (cdr entry)) (forget id)))
                     'closed))
      (cons 'delete (lambda (id) (forget id) #t))
-     (cons 'select-model (lambda (id provider model reasoning) #f)))))
+     (cons 'select-model (lambda (id provider model reasoning) #f))
+     ;; The 0.6.0 operations: the source the program provides carries them (eutopia's
+     ;; program.md); a source that does not is a deployment without them, not an error.
+     (cons 'history (lambda (id cursor limit order)
+                      (let ((s (session-of id)))
+                        (if (and s (memq 'history (map car (source))))
+                            ((op 'history) s cursor limit order)
+                            (list (cons 'items '()) (cons 'cursor #f)
+                                  (cons 'has_more #f) (cons 'reset #f))))))
+     (cons 'fork (lambda (id at)
+                   (let ((s (session-of id)))
+                     (if (and s (memq 'fork (map car (source))))
+                         ((op 'fork) s at)
+                         (error "protocol-host: the session source has no fork")))))
+     (cons 'rewind (lambda (id at text)
+                     (let ((s (session-of id)))
+                       (if (and s (memq 'rewind (map car (source))))
+                           ((op 'rewind) s at text)
+                           (error "protocol-host: the session source has no rewind")))))
+     (cons 'models (lambda () '())))))
 
 (define (protocol-host-service host)
   "What a consumer of this component may call: the host itself, by the operations it offers."
