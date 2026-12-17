@@ -47,8 +47,9 @@ pre-step already claimed its batch. A message nobody meant to be a turn uses thi
 a mode says what a message does, not how much it matters.
 
 **A mode is not a claim.** Sending `steer` on a session another connection holds is refused
-like any other write; the mode does not open a second writer's path in. A connection that
-holds no claim sends no message of any mode.
+like any other write; the mode does not open a second writer's path in. `queue` is the one
+exception: it acts on the next turn, not this one, so it needs no claim and waits in the
+session's inbox.
 
 **A mode is not stored as part of the message.** It is a property of how the message was
 sent, and the record holds the message that resulted — a queued message that became a turn

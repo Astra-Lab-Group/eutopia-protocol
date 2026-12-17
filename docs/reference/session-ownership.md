@@ -28,8 +28,15 @@ nothing.
 |:--|:--|:--|
 | attach, receive the event stream | nothing | allowed — any number of observers |
 | answer a `session/request` sent to the connection | nothing beyond being attached | allowed — see below |
-| prompt, cancel | the turn claim | refused, with the holder named |
+| `queue` a message | nothing — it is the next turn, not this one | allowed; it waits in the session's inbox |
+| `steer`, `inject`, `interrupt`, `cancel` | the turn claim | refused, with the holder named |
 | take the session over | an explicit act | the holder is demoted to observer and told |
+
+**Only `queue` crosses a claim.** It does not touch the running turn: the message is
+enqueued and becomes the next turn when the current one ends. `steer`, `inject`,
+`interrupt` and `cancel` all act on the turn in flight, so they need the claim. A queued
+message is taken in arrival order and the next turn is admitted under the claim of the
+connection that queued it.
 
 **Answering a request needs no claim.** A `session/request` the host sent to the attached
 connections may be answered by any of them that was sent it. A connection that cannot show
