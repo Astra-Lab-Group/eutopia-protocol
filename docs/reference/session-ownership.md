@@ -73,8 +73,9 @@ the same turn.
 
 - Which clients may attach at all — that is access's question, and it is answered before a
   session is reached.
-- Whether a turn may be queued behind another writer's turn rather than refused. Until that
-  exists, a second writer is refused.
+- How a message is handled once it is admitted — queue, steer, interrupt or inject. That
+  is [Input modes](input-modes.md), and it is the writer's own choice within its turn,
+  which is why it is a different question.
 - How the host learns that a connection ended; that is the transport's business.
 
 ## The contract in one sentence
