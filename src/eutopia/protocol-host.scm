@@ -25,6 +25,7 @@
             connections-attach! connections-detach! connections-attached
             connections-request connections-settle!
             host-attach! host-detach! host-attached host-request host-settle!
+            host-answerer host-wire-payload
             host-claim-refusal-session host-claim-refusal-holder host-claim-refusal-since
             host-claim-refusal-message
             component-provides component-version protocol-host-effect-body
@@ -323,6 +324,47 @@ twice, which is what a restart is."
 (define (host-request h session-id kind payload write!)
   "Ask every attached connection and wait for the first answer, or #f."
   (connections-request (host-attachments h) session-id kind payload write!))
+
+(define (host-wire-payload value)
+  "A request payload as plain wire data: symbol keys and values become strings, an alist
+becomes an object, a list becomes an array. The host owns what a request is; the wire owns
+how it is written, and this is the one conversion between the two."
+  (cond ((symbol? value) (symbol->string value))
+        ((and (list? value) (pair? value)
+              (every (lambda (p) (and (pair? p)
+                                      (or (symbol? (car p)) (string? (car p)))))
+                     value))
+         (map (lambda (p)
+                (cons (if (symbol? (car p)) (symbol->string (car p)) (car p))
+                      (host-wire-payload (cdr p))))
+              value))
+        ;; guile-json writes a list as an object and a vector as an array: an array is a
+        ;; vector on the way out
+        ((list? value) (list->vector (map host-wire-payload value)))
+        (else value)))
+
+(define (host-answerer h session-id write!)
+  "An answerer over the session's attached connections, for the components that ask a human.
+
+   eutopia-approval's `approval-await` takes an answerer — a procedure of one request answering
+   allow-once / allow-always / refuse, or absent. eutopia-tool-ask-user's `ask-once` takes one
+   answering an answer value, skipped, timed-out, or no-answer. Both map onto the same round
+   trip: a `session/request` sent to every connection attached to SESSION-ID
+   (session-ownership.md). This is the bridge — the host owns the connections, so the host
+   hands the customer the procedure that asks them.
+
+   WRITE! is the wire's: (write! id kind payload connection). An approval answers with the
+   option key (a string on the wire) as a symbol; nobody answering is `absent`, which
+   approval-await turns into a refusal by absence (approval.md). A question answers what the
+   surface said, `skipped` when it skipped, `timed-out` when nobody took it."
+  (lambda (request)
+    (let* ((approval? (and (pair? request) (assq 'operation request)))
+           (kind (if approval? 'approval 'question))
+           (answer (host-request h session-id kind request write!)))
+      (cond
+       ((not answer) (if approval? 'absent 'timed-out))
+       ((string? answer) (string->symbol answer))
+       (else answer)))))
 
 (define (host-settle! h id answer)
   "Settle a pending request with an answer from one recipient."
