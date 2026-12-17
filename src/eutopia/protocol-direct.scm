@@ -317,6 +317,7 @@ refused or raised."
           (cons 'write-update (lambda (session-id event)
                                 (direct-write-update serving session-id event)))
           (cons 'notifier (lambda (session-id) (direct-notifier serving session-id)))
+          (cons 'write-request direct-write-request)
           (cons 'in in)
           (cons 'out out))))
 
