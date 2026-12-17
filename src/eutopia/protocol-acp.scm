@@ -189,11 +189,16 @@ does is not."
         (loop)))))
 
 (define (protocol-acp-service adapter in out)
-  "What a consumer of this component may call: the adapter over the host, and the connection
-   it serves."
+  "What a consumer of this component may call: the adapter over the host, the connection it
+   serves, and the notifier a deployment binds its event sink to.
+
+   The notifier is the writer this connection owns: a deployment binds its sink to it around
+   the run, so a notification is written by the one writer the connection has. Exposing it
+   here is what lets a deployment serve the surface without knowing the transport's shape."
   (list 'service
         (cons 'adapter adapter)
         (cons 'serve (lambda () (acp-serve adapter in out)))
+        (cons 'notifier (lambda () (acp-notifier out)))
         (cons 'in in)
         (cons 'out out)))
 
