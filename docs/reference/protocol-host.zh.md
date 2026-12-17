@@ -45,6 +45,10 @@
 **映射存在于上游会话模式之外。** 一次重启能在不触碰上游格式的情况下恢复它，所以一个协议
 自己的会话表示，永远不是存放 harness 事实的地方。
 
+**在磁盘上，映射是部署 home 下的一个文件 `mapping.scm`**（见 [Program](https://github.com/Astra-Lab-Group/eutopia/blob/master/docs/reference/program.zh.md)
+「一个部署的数据存在哪里」）：每次写入都刷盘，同一个文件上的新宿主从它开始。没有文件时它是内存里的
+store，重启不保留。
+
 **恢复不继承模型。** 一个恢复会话的上游不携带模型选择，所以宿主提供组合的缺省。一个经由
 宿主创建的会话，携带它被创建时的模型。
 
@@ -53,6 +57,11 @@
 **会话后端就是 harness 的会话表面，host 是它的客户。** host 不自己开运行时：它创建、寻址、
 关闭后端所拥有的东西，数据面留在那里。接口只有七个操作，不多一个——提供 wire 格式的后端
 是适配器，那是另一回事。
+
+**后端所包裹的来源在 context 上以 `sessions` 提供。** 程序在装配之后把它放到那里
+（见 [Program](https://github.com/Astra-Lab-Group/eutopia/blob/master/docs/reference/program.zh.md)）：
+`open`、`prompt`、`live?` 与 `close`。host 按 key 读它，不 import harness——这正是同一个
+host 能被任意协议所用的原因。
 
 | 操作 | 输入 | 输出 |
 |:--|:--|:--|
