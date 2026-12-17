@@ -578,13 +578,13 @@
 ;;; ---------------------------------------------------------------------------
 
 (define (srq-ids port)
-  "The srq request ids written to PORT."
+  "The request ids written to PORT."
   (let* ((text (get-output-string port))
          (len (string-length text)))
     (let loop ((i 0) (acc '()))
       (cond
        ((>= i len) (reverse acc))
-       ((and (<= (+ i 4) len) (string=? (substring text i (+ i 4)) "srq-"))
+       ((and (<= (+ i 4) len) (string=? (substring text i (+ i 4)) "req-"))
         (let scan ((j i))
           (if (and (< j len)
                    (or (char-alphabetic? (string-ref text j))
@@ -606,18 +606,18 @@
   "Once PORT carries a request id, settle it with ANSWER (a string, or #f for a decline)."
   (let ((id (wait-for-id port 200)))
     (when id
-      (acp-settle-answer hub (if answer
-                                 (list (cons "jsonrpc" "2.0") (cons "id" id)
-                                       (cons "result" answer))
-                                 (list (cons "jsonrpc" "2.0") (cons "id" id)
-                                       (cons "error" (cons "code" -32001))))))))
+      (host-settle! hub id (or answer #f)))))
+
+(define (hub-write! id kind payload connection)
+  "The wire frame of one session/request, as the test host asks its connections to write it."
+  (acp-write-request id kind payload (cadr connection)))
 
 (define (request-in-thread hub session-id kind payload)
-  "Run hub-request in a thread; the car of the returned box becomes its result."
+  "Run host-request in a thread; the car of the returned box becomes its result."
   (let ((box (list 'pending)))
     (call-with-new-thread
      (lambda ()
-       (let ((value (hub-request hub session-id kind payload)))
+       (let ((value (host-request hub session-id kind payload hub-write!)))
          (set-car! box value))))
     box))
 
@@ -631,11 +631,11 @@
 ;;; "A `session/request` the host sent to the attached connections may be answered by any of
 ;;; them that was sent it."
 (check-that "a request is sent to every attached connection, and the first answer settles it"
-  (let* ((hub (make-acp-hub))
+  (let* ((hub (fresh-host))
          (a (open-output-string))
          (b (open-output-string)))
-    (hub-attach! hub 'session-1 (list 1 a))
-    (hub-attach! hub 'session-1 (list 2 b))
+    (host-attach! hub 'session-1 (list 1 a))
+    (host-attach! hub 'session-1 (list 2 b))
     (let* ((rq (request-in-thread hub 'session-1 'approval '((kind . approval))))
            (id-a (wait-for-id a 200))
            (id-b (wait-for-id b 200)))
@@ -647,9 +647,9 @@
 ;;; "A request every recipient declined, or whose recipients all disconnected, is settled as
 ;;; unanswered — it is not re-sent to a connection that attached later."
 (check-that "a request every recipient declined is unanswered, and a later connection is not a recipient"
-  (let* ((hub (make-acp-hub))
+  (let* ((hub (fresh-host))
          (a (open-output-string)))
-    (hub-attach! hub 'session-2 (list 1 a))
+    (host-attach! hub 'session-2 (list 1 a))
     (let* ((rq (request-in-thread hub 'session-2 'question '((ask . "which?"))))
            (id-a (wait-for-id a 200)))
       (and id-a
@@ -658,11 +658,11 @@
 
 ;;; A connection that declines does not win; the next attached connection that answers does.
 (check-that "a declining connection does not settle the request"
-  (let* ((hub (make-acp-hub))
+  (let* ((hub (fresh-host))
          (a (open-output-string))
          (b (open-output-string)))
-    (hub-attach! hub 'session-3 (list 1 a))
-    (hub-attach! hub 'session-3 (list 2 b))
+    (host-attach! hub 'session-3 (list 1 a))
+    (host-attach! hub 'session-3 (list 2 b))
     (let* ((rq (request-in-thread hub 'session-3 'approval '((kind . approval))))
            (id-a (wait-for-id a 200))
            (id-b (wait-for-id b 200)))
@@ -673,9 +673,9 @@
 
 ;;; "a frame this reader sees carrying an id and no method settles a pending request"
 (check-that "an id-only frame settles the pending request"
-  (let* ((hub (make-acp-hub))
+  (let* ((hub (fresh-host))
          (a (open-output-string)))
-    (hub-attach! hub 'session-4 (list 1 a))
+    (host-attach! hub 'session-4 (list 1 a))
     (let* ((rq (request-in-thread hub 'session-4 'approval '((kind . approval))))
            (id-a (wait-for-id a 200)))
       (and id-a
