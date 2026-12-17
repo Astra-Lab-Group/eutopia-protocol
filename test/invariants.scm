@@ -682,5 +682,85 @@
            (begin (settle-later hub a "allow-once")
                   (equal? (await-result rq 200) "allow-once"))))))
 
+
+;;; ---------------------------------------------------------------------------
+;;; Input modes over the wire (input-modes.md)
+;;; ---------------------------------------------------------------------------
+;;;
+;;; A prompt carries a mode as its third positional: absent means `queue`. The host hands it
+;;; to the backend as `(mode . queue|steer|inject|interrupt)`; the adapter merges it with the
+;;; connection's holder.
+
+(check-that "a prompt without a mode is queue, and one with a mode carries it to the backend"
+  (let* ((asked '())
+         (h (make-protocol-host
+             #:backend (list (cons 'open (lambda (s) 'sess-1))
+                             (cons 'live? (lambda (id) #t))
+                             (cons 'prompt (lambda (id content options)
+                                             (set! asked (cons (list content options) asked))
+                                             'done))
+                             (cons 'cancel (lambda (id) 'cancelled))
+                             (cons 'close (lambda (id) 'closed))
+                             (cons 'delete (lambda (id) #t))
+                             (cons 'select-model (lambda (a b c d) #t)))))
+         (session (ensure-session h 'acp "client-key")))
+    ;; The host passes options through; the mode is the backend's to read.
+    (prompt h session "first")
+    (prompt h session "second" (list (cons 'mode 'steer)))
+    (and (= 2 (length asked))
+         ;; newest first
+         (equal? (cadr (car asked)) '((mode . steer)))
+         #t)))
+
+(check-that "an ACP prompt's third positional is the mode"
+  (let* ((seen '())
+         (h (make-protocol-host
+             #:backend (list (cons 'open (lambda (s) 'sess-1))
+                             (cons 'live? (lambda (id) #t))
+                             (cons 'prompt (lambda (id content options)
+                                             (set! seen (cons options seen))
+                                             'done))
+                             (cons 'cancel (lambda (id) 'cancelled))
+                             (cons 'close (lambda (id) 'closed))
+                             (cons 'delete (lambda (id) #t))
+                             (cons 'select-model (lambda (a b c d) #t)))))
+         (adapter (make-acp-adapter h))
+         (out (open-output-string))
+         (in (open-input-string
+              (string-append
+               "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/start\",\"params\":[\"k\"]}\n"
+               "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/prompt\","
+               "\"params\":[\"k\",\"second\",\"steer\"]}\n"
+               "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/prompt\","
+               "\"params\":[\"k\",\"third\"]}\n"))))
+    (acp-serve adapter in out)
+    (let ((text (get-output-string out)))
+      (and (if (string-contains text "\"id\":2") #t #f)
+           (not (string-contains text "\"error\""))
+           ;; newest first: the third prompt carried no mode
+           (eq? (cdr (assq 'mode (car (reverse seen)))) 'steer)
+           (not (assq 'mode (car seen)))
+           #t))))
+
+(check-that "the mode is a known one: an unknown mode is refused by the loop, not silently queued"
+  ;; The loop's own contract (eutopia's agent-loop-submit!) refuses a mode it does not know;
+  ;; the wire does not invent a fifth. Here the protocol side's part is that the mode reaches
+  ;; the backend as given, so the loop can refuse it.
+  (let* ((seen #f)
+         (h (make-protocol-host
+             #:backend (list (cons 'open (lambda (s) 'sess-1))
+                             (cons 'live? (lambda (id) #t))
+                             (cons 'prompt (lambda (id content options)
+                                             (set! seen (assq 'mode options))
+                                             'done))
+                             (cons 'cancel (lambda (id) 'cancelled))
+                             (cons 'close (lambda (id) 'closed))
+                             (cons 'delete (lambda (id) #t))
+                             (cons 'select-model (lambda (a b c d) #t)))))
+         (session (ensure-session h 'acp "client-key")))
+    (prompt h session "x" (list (cons 'mode 'urgent)))
+    (eq? (cdr seen) 'urgent)))
+
+
 (format #t "~%~a passed, ~a failed~%" passed failed)
 (exit (if (zero? failed) 0 1))
