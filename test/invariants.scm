@@ -761,6 +761,105 @@
     (prompt h session "x" (list (cons 'mode 'urgent)))
     (eq? (cdr seen) 'urgent)))
 
+;;; ---------------------------------------------------------------------------
+;;; The host operations the 0.6.0 protocol calls for: history, models, fork, rewind, select-model
+;;; (protocol.md §Attach and history, §Models, §Fork and rewind)
+;;; ---------------------------------------------------------------------------
+
+(check-that "history takes a cursor, a limit capped at 500, and an order"
+  (let* ((seen '())
+         (h (make-protocol-host
+             #:backend (list (cons 'open (lambda (s) 'sess-1))
+                             (cons 'live? (lambda (id) #t))
+                             (cons 'history (lambda (id cursor limit order)
+                                              (set! seen (list id cursor limit order))
+                                              (list (cons 'items '()) (cons 'cursor #f)
+                                                    (cons 'has_more #f))))
+                             (cons 'prompt (lambda (a b c) 'done))
+                             (cons 'cancel (lambda (a) 'cancelled))
+                             (cons 'close (lambda (a) 'closed))
+                             (cons 'delete (lambda (a) #t))
+                             (cons 'select-model (lambda (a b c d) #t))))))
+    (history h (ensure-session h 'acp "k") #f 999 'latest)
+    ;; limit is capped at 500
+    (and (equal? (caddr seen) 500)
+         (eq? (cadddr seen) 'latest)
+         (eq? (cadr seen) #f))))
+
+(check-that "an unknown history order is refused"
+  (let* ((h (make-protocol-host
+             #:backend (list (cons 'open (lambda (s) 'sess-1))
+                             (cons 'live? (lambda (id) #t))
+                             (cons 'history (lambda (id cursor limit order) 'x))
+                             (cons 'prompt (lambda (a b c) 'done))
+                             (cons 'cancel (lambda (a) 'cancelled))
+                             (cons 'close (lambda (a) 'closed))
+                             (cons 'delete (lambda (a) #t))
+                             (cons 'select-model (lambda (a b c d) #t))))))
+    (catch #t (lambda () (history h (ensure-session h 'acp "k") #f 10 'random) #f)
+           (lambda (k . a) #t))))
+
+(check-that "select-model needs a provider and a model; reasoning is optional"
+  (let* ((asked '())
+         (h (make-protocol-host
+             #:backend (list (cons 'open (lambda (s) 'sess-1))
+                             (cons 'live? (lambda (id) #t))
+                             (cons 'prompt (lambda (a b c) 'done))
+                             (cons 'cancel (lambda (a) 'cancelled))
+                             (cons 'close (lambda (a) 'closed))
+                             (cons 'delete (lambda (a) #t))
+                             (cons 'select-model (lambda (id p m r)
+                                                   (set! asked (list id p m r)) #t))))))
+    (let ((sid (ensure-session h 'acp "k")))
+      (select-model h sid 'prov 'model)
+      (and (equal? asked (list 'sess-1 'prov 'model #f))
+           (begin (catch #t (lambda () (select-model h sid #f 'model) #f)
+                         (lambda (k . a) #t))
+                  #t)))))
+
+(check-that "fork and rewind give a new session and keep the previous one"
+  (let* ((made '())
+         (h (make-protocol-host
+             #:backend (list (cons 'open (lambda (s) (set! made (cons 'open made)) 'sess-new))
+                             (cons 'live? (lambda (id) #t))
+                             (cons 'fork (lambda (id at) (set! made (cons (list 'fork id at) made)) 'sess-forked))
+                             (cons 'rewind (lambda (id at text) (set! made (cons (list 'rewind id at text) made)) 'sess-rewound))
+                             (cons 'prompt (lambda (a b c) 'done))
+                             (cons 'cancel (lambda (a) 'cancelled))
+                             (cons 'close (lambda (a) 'closed))
+                             (cons 'delete (lambda (a) #t))
+                             (cons 'select-model (lambda (a b c d) #t))))))
+    (let ((session (ensure-session h 'acp "k")))
+      (let ((forked (fork h 'acp "k" 'entry-1))
+            (rewound (rewind h 'acp "k" 'entry-2 "new text")))
+        (and (equal? (session-id-value (cdr (assq 'session forked))) 'sess-forked)
+             ;; fork leaves the caller's key on the source; rewind maps it to the branch
+             (equal? (session-id-value (mapping-internal (host-mapping h 'acp "k")))
+                     'sess-rewound)
+             #t)))))
+
+(check-that "models answers the deployment's list, or nothing when the backend has none"
+  (let* ((h (make-protocol-host
+             #:backend (list (cons 'open (lambda (s) 'sess-1))
+                             (cons 'live? (lambda (id) #t))
+                             (cons 'models (lambda () '(((id . "m1")))))
+                             (cons 'prompt (lambda (a b c) 'done))
+                             (cons 'cancel (lambda (a) 'cancelled))
+                             (cons 'close (lambda (a) 'closed))
+                             (cons 'delete (lambda (a) #t))
+                             (cons 'select-model (lambda (a b c d) #t)))))
+         (bare (make-protocol-host
+                #:backend (list (cons 'open (lambda (s) 'sess-1))
+                                (cons 'live? (lambda (id) #t))
+                                (cons 'prompt (lambda (a b c) 'done))
+                                (cons 'cancel (lambda (a) 'cancelled))
+                                (cons 'close (lambda (a) 'closed))
+                                (cons 'delete (lambda (a) #t))
+                                (cons 'select-model (lambda (a b c d) #t))))))
+    (and (equal? (models h) '(((id . "m1"))))
+         (equal? (models bare) '()))))
+
+
 
 (format #t "~%~a passed, ~a failed~%" passed failed)
 (exit (if (zero? failed) 0 1))

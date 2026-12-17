@@ -12,7 +12,7 @@
   #:use-module (eutopia cordis)
   #:export (make-protocol-host host-restart
             ensure-session prompt cancel close-session list-sessions
-            delete-session rewind select-model
+            delete-session rewind fork select-model history models
             host-mapping mapping-internal mapping-created mapping-activity
             host-adapters register-adapter! find-adapter
             make-adapter register-ui-client! ui-client? adapter? adapter-id
@@ -515,24 +515,57 @@ answered: a control operation returns a value, never a stream.
       (mapping-drop! (host-store h) protocol external))
     #t))
 
-(define (rewind h protocol external sequence)
-  "\"The caller's key now maps to the branch.\" The old session stays addressable by the id the
-answer carries, so a caller can close it."
-  (let* ((previous (and (mapping-ref (host-store h) protocol external)
-                        (mapping-internal (mapping-ref (host-store h) protocol external))))
-         (id (backend-create! h '()))
+(define (rewind h protocol external at text)
+  "\"The caller's key now maps to the branch.\" AT is the entry id of the user input being
+acted on, and TEXT is the new input; the branch is where the caller's key now points and the
+old session stays addressable, archived, by the id the answer carries."
+  (let* ((row (mapping-ref (host-store h) protocol external))
+         (previous (and row (mapping-internal row)))
+         (id (if (assq 'rewind (host-backend h))
+                 ((backend-op h 'rewind) (session-id-value previous) at text)
+                 (backend-create! h '())))
          (created (current-time)))
     (mapping-set! (host-store h) protocol external
                   (make-mapping (make-session-id id (default-model-selection)) created created))
     (list (cons 'session (make-session-id id (default-model-selection)))
           (cons 'previous previous))))
 
-(define (select-model h session-id provider model reasoning)
-  "\"All three values are required.\""
-  (unless (and provider model reasoning)
-    (error "protocol-host: select-model needs a provider, a model and a reasoning effort"))
-  ((backend-op h 'select-model) (session-id-value session-id) provider model reasoning)
-  'selected)
+(define (fork h protocol external at)
+  "Branch a session at a completed turn: a new session whose record keeps every entry before AT.
+The source session is unchanged, and the caller's key still names it — a fork is a new session
+the interface opens as a new tab, not a replacement for the current one."
+  (let* ((row (mapping-ref (host-store h) protocol external))
+         (source (and row (mapping-internal row)))
+         (id (if (assq 'fork (host-backend h))
+                 ((backend-op h 'fork) (session-id-value source) at)
+                 (error "protocol-host: the backend has no fork"))))
+    (list (cons 'session (make-session-id id (default-model-selection)))
+          (cons 'previous source))))
+
+(define (history h session-id cursor limit order)
+  "One page of the session's projected history. CURSOR is opaque; LIMIT defaults to 100 and
+is capped at 500; ORDER is `latest` (the default) or `oldest`. A stale cursor answers
+`reset`."
+  (let ((cap (min (or limit 100) 500))
+        (ord (or order 'latest)))
+    (unless (memq ord '(latest oldest))
+      (error "protocol-host: history order is latest or oldest" ord))
+    ((backend-op h 'history) (session-id-value session-id) cursor cap ord)))
+
+(define (models h)
+  "The models the deployment offers: each with its own description."
+  (if (assq 'models (host-backend h))
+      ((backend-op h 'models))
+      '()))
+
+(define (select-model h session-id provider model . reasoning)
+  "\"All three values are required\" — reasoning is optional: omitted, the deployment
+default is used."
+  (let ((effort (if (null? reasoning) #f (car reasoning))))
+    (unless (and provider model)
+      (error "protocol-host: select-model needs a provider and a model"))
+    ((backend-op h 'select-model) (session-id-value session-id) provider model effort)
+    'selected))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Adapters and UI clients
@@ -649,8 +682,13 @@ answer carries, so a caller can close it."
         (cons 'close (lambda (session-id) (close-session host session-id)))
         (cons 'list (lambda (protocol . rest) (apply list-sessions host protocol rest)))
         (cons 'delete (lambda (protocol external) (delete-session host protocol external)))
-        (cons 'select-model (lambda (session-id provider model reasoning)
-                              (select-model host session-id provider model reasoning)))
+        (cons 'select-model (lambda (session-id provider model . reasoning)
+                              (apply select-model host session-id provider model reasoning)))
+        (cons 'fork (lambda (protocol external at) (fork host protocol external at)))
+        (cons 'rewind (lambda (protocol external at text) (rewind host protocol external at text)))
+        (cons 'history (lambda (session-id cursor limit order)
+                         (history host session-id cursor limit order)))
+        (cons 'models (lambda () (models host)))
         (cons 'host host)))
 
 (define (protocol-host-effect-body ctx config)
