@@ -54,9 +54,16 @@ ends the read rather than hanging.
 
 | Member | Value |
 |:--|:--|
-| `acp-request` | Sends a request and blocks for its answer |
+| `acp-request` | Sends a request over one connection and blocks for its answer |
 | `acp-request-open` | Writes the request and returns the id the client answers |
 | `acp-request-read` | Reads one answer for an id from the connection |
+| `make-acp-hub`, `hub-attach!`, `hub-detach!`, `hub-request` | One process's attached connections, and a request several of them may answer |
+
+**A request may be answered by any attached connection that was sent it.** A hub records
+the connections attached to a session; `hub-request` writes a `session/request` to each of
+them at once and waits for the first answer (session-ownership.md). A connection that cannot
+show the request declines; every recipient declining or disconnecting settles it as
+unanswered, and a connection that attaches later is not a recipient.
 
 **A question is not an approval.** `approval` names an operation and its consequence, and
 the answers are the options `eutopia-approval` offers; `question` asks the human something a

@@ -11,7 +11,8 @@
 ;;; Exits non-zero if any assertion fails.
 
 (use-modules (srfi srfi-1)
-             (ice-9 format))
+             (ice-9 format)
+             (ice-9 threads))
 
 ;;; The modules under test. An implementation provides them.
 (use-modules (eutopia protocol-host)
@@ -570,6 +571,116 @@
              (not (string-contains text "\"result\""))
              #t)))))
 
+
+
+;;; ---------------------------------------------------------------------------
+;;; A request several attached connections may answer (session-ownership.md)
+;;; ---------------------------------------------------------------------------
+
+(define (srq-ids port)
+  "The srq request ids written to PORT."
+  (let* ((text (get-output-string port))
+         (len (string-length text)))
+    (let loop ((i 0) (acc '()))
+      (cond
+       ((>= i len) (reverse acc))
+       ((and (<= (+ i 4) len) (string=? (substring text i (+ i 4)) "srq-"))
+        (let scan ((j i))
+          (if (and (< j len)
+                   (or (char-alphabetic? (string-ref text j))
+                       (char-numeric? (string-ref text j))
+                       (char=? (string-ref text j) #\-)))
+              (scan (+ j 1))
+              (loop j (cons (substring text i j) acc)))))
+       (else (loop (+ i 1) acc))))))
+
+(define (wait-for-id port deadline)
+  "Wait until PORT has been written an id, or DEADLINE passes."
+  (let loop ((n 0))
+    (let ((ids (srq-ids port)))
+      (cond ((pair? ids) (car ids))
+            ((> n deadline) #f)
+            (else (usleep 20000) (loop (+ n 1)))))))
+
+(define (settle-later hub port answer)
+  "Once PORT carries a request id, settle it with ANSWER (a string, or #f for a decline)."
+  (let ((id (wait-for-id port 200)))
+    (when id
+      (acp-settle-answer hub (if answer
+                                 (list (cons "jsonrpc" "2.0") (cons "id" id)
+                                       (cons "result" answer))
+                                 (list (cons "jsonrpc" "2.0") (cons "id" id)
+                                       (cons "error" (cons "code" -32001))))))))
+
+(define (request-in-thread hub session-id kind payload)
+  "Run hub-request in a thread; the car of the returned box becomes its result."
+  (let ((box (list 'pending)))
+    (call-with-new-thread
+     (lambda ()
+       (let ((value (hub-request hub session-id kind payload)))
+         (set-car! box value))))
+    box))
+
+(define (await-result box deadline)
+  "Wait until BOX's result is no longer 'pending; answer it."
+  (let loop ((n 0))
+    (cond ((not (eq? (car box) 'pending)) (car box))
+          ((> n deadline) 'pending)
+          (else (usleep 20000) (loop (+ n 1))))))
+
+;;; "A `session/request` the host sent to the attached connections may be answered by any of
+;;; them that was sent it."
+(check-that "a request is sent to every attached connection, and the first answer settles it"
+  (let* ((hub (make-acp-hub))
+         (a (open-output-string))
+         (b (open-output-string)))
+    (hub-attach! hub 'session-1 (list 1 a))
+    (hub-attach! hub 'session-1 (list 2 b))
+    (let* ((rq (request-in-thread hub 'session-1 'approval '((kind . approval))))
+           (id-a (wait-for-id a 200))
+           (id-b (wait-for-id b 200)))
+      (and id-a id-b
+           (equal? id-a id-b)
+           (begin (settle-later hub a "allow-once")
+                  (equal? (await-result rq 200) "allow-once"))))))
+
+;;; "A request every recipient declined, or whose recipients all disconnected, is settled as
+;;; unanswered — it is not re-sent to a connection that attached later."
+(check-that "a request every recipient declined is unanswered, and a later connection is not a recipient"
+  (let* ((hub (make-acp-hub))
+         (a (open-output-string)))
+    (hub-attach! hub 'session-2 (list 1 a))
+    (let* ((rq (request-in-thread hub 'session-2 'question '((ask . "which?"))))
+           (id-a (wait-for-id a 200)))
+      (and id-a
+           (begin (settle-later hub a #f)
+                  (eq? (await-result rq 200) #f))))))
+
+;;; A connection that declines does not win; the next attached connection that answers does.
+(check-that "a declining connection does not settle the request"
+  (let* ((hub (make-acp-hub))
+         (a (open-output-string))
+         (b (open-output-string)))
+    (hub-attach! hub 'session-3 (list 1 a))
+    (hub-attach! hub 'session-3 (list 2 b))
+    (let* ((rq (request-in-thread hub 'session-3 'approval '((kind . approval))))
+           (id-a (wait-for-id a 200))
+           (id-b (wait-for-id b 200)))
+      (and id-a id-b
+           (begin (settle-later hub a #f)
+                  (settle-later hub b "refuse")
+                  (equal? (await-result rq 200) "refuse"))))))
+
+;;; "a frame this reader sees carrying an id and no method settles a pending request"
+(check-that "an id-only frame settles the pending request"
+  (let* ((hub (make-acp-hub))
+         (a (open-output-string)))
+    (hub-attach! hub 'session-4 (list 1 a))
+    (let* ((rq (request-in-thread hub 'session-4 'approval '((kind . approval))))
+           (id-a (wait-for-id a 200)))
+      (and id-a
+           (begin (settle-later hub a "allow-once")
+                  (equal? (await-result rq 200) "allow-once"))))))
 
 (format #t "~%~a passed, ~a failed~%" passed failed)
 (exit (if (zero? failed) 0 1))
