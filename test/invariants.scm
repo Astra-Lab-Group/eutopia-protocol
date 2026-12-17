@@ -18,6 +18,7 @@
 (use-modules (eutopia protocol-host)
              (eutopia protocol-acp)
              (eutopia protocol-a2a)
+             (eutopia protocol-direct)
              (eutopia acp-app))
 
 ;;; ---------------------------------------------------------------------------
@@ -858,6 +859,38 @@
                                 (cons 'select-model (lambda (a b c d) #t))))))
     (and (equal? (models h) '(((id . "m1"))))
          (equal? (models bare) '()))))
+
+
+;;; ---------------------------------------------------------------------------
+;;; protocol-direct — the harness's own wire (protocol.md)
+;;; ---------------------------------------------------------------------------
+;;;
+;;; "This is the protocol an interface client speaks directly: its methods are the host's
+;;; operations under the names the document gives them, so there is no semantic translation
+;;; here — only framing."
+
+(define (direct-serving-of host in out)
+  (let* ((svc (protocol-direct-service host in out))
+         (serving (cdr (assq 'serving (cdr svc)))))
+    serving))
+
+(check-that "the direct wire speaks protocol.md's method names"
+  (let* ((out (open-output-string))
+         (in (open-input-string
+              (string-append
+               "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\","
+               "\"params\":{\"session\":\"client-key\"}}\n"
+               "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/list\","
+               "\"params\":{}}\n")))
+         (h (fresh-host))
+         (serving (direct-serving-of h in out)))
+    (direct-serve serving in out)
+    (let ((text (get-output-string out)))
+      (and (if (string-contains text "\"id\":1") #t #f)
+           (if (string-contains text "session-1") #t #f)
+           ;; no error frame for either call
+           (if (string-contains text "\"error\"") #f #t)
+           #t))))
 
 
 
