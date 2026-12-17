@@ -31,8 +31,8 @@
 | `close-session` | 内部会话 id | 终态 | 历史保留 |
 | `cancel` | 会话 id | 终态 | 与 `prompt` 是不同的路径 |
 | `delete-session` | 键 | 映射丢弃、产物移除 | 对未知键幂等 |
-| `rewind` | 键、含端的事件序号 | 新的与旧的会话 id | 调用者的键现在指向那个分支 |
-| `select-model` | 会话 id、提供者、模型、推理强度 | 确认 | 三个值都必须给出 |
+| `rewind` | 键、被操作的那条用户输入的条目 id，以及新的文本 | 新的与旧的会话 id | 调用者的键现在指向那个分支；旧会话保留为 archived |
+| `select-model` | 会话 id、提供者、模型、可选推理强度 | 确认 | 推理强度可选；省略时用部署默认 |
 
 **宿主持有一个持久映射。**
 
@@ -71,7 +71,7 @@ host 能被任意协议所用的原因。
 | `cancel` | 会话 id | 终止状态 |
 | `close` | 会话 id | 终止状态 |
 | `delete` | 会话 id | 未规定 |
-| `select-model` | 会话 id、provider、model、reasoning effort | 未规定 |
+| `select-model` | 会话 id、provider、model、可选 reasoning effort | 未规定 |
 
 **回合结果是一个值，不是流。** 它携带该回合的终止状态、整体到达；token 流是另一种值，
 由数据面承载，host 从不产生它。正是这条区分让 `prompt` 成为控制操作。
