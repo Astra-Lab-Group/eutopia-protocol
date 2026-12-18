@@ -860,6 +860,61 @@
     (and (equal? (models h) '(((id . "m1"))))
          (equal? (models bare) '()))))
 
+;;; ---------------------------------------------------------------------------
+;;; config/describe and config/set (protocol.md §Configuration)
+;;; ---------------------------------------------------------------------------
+
+(check-that "config/describe answers the deployment's configuration, or nothing when there is none"
+  (let* ((h (make-protocol-host
+             #:backend (list (cons 'open (lambda (s) 'sess-1))
+                             (cons 'live? (lambda (id) #t))
+                             (cons 'config-describe (lambda () '((llm (config ((model "m1")))))))
+                             (cons 'prompt (lambda (a b c) 'done))
+                             (cons 'cancel (lambda (a) 'cancelled))
+                             (cons 'close (lambda (a) 'closed))
+                             (cons 'delete (lambda (a) #t))
+                             (cons 'select-model (lambda (a b c d) #t)))))
+         (bare (make-protocol-host
+                #:backend (list (cons 'open (lambda (s) 'sess-1))
+                                (cons 'live? (lambda (id) #t))
+                                (cons 'prompt (lambda (a b c) 'done))
+                                (cons 'cancel (lambda (a) 'cancelled))
+                                (cons 'close (lambda (a) 'closed))
+                                (cons 'delete (lambda (a) #t))
+                                (cons 'select-model (lambda (a b c d) #t))))))
+    (and (equal? (config-describe h) '((llm (config ((model "m1"))))))
+         (equal? (config-describe bare) '()))))
+
+(check-that "config/set changes one field through the backend"
+  (let* ((seen '())
+         (h (make-protocol-host
+             #:backend (list (cons 'open (lambda (s) 'sess-1))
+                             (cons 'live? (lambda (id) #t))
+                             (cons 'config-set (lambda (component field value)
+                                                 (set! seen (list component field value))
+                                                 value))
+                             (cons 'prompt (lambda (a b c) 'done))
+                             (cons 'cancel (lambda (a) 'cancelled))
+                             (cons 'close (lambda (a) 'closed))
+                             (cons 'delete (lambda (a) #t))
+                             (cons 'select-model (lambda (a b c d) #t))))))
+    (and (equal? (config-set h 'llm 'model "m2") "m2")
+         (equal? seen '(llm model "m2")))))
+
+(check-that "a backend with no config/set refuses rather than pretending"
+  (let ((bare (make-protocol-host
+               #:backend (list (cons 'open (lambda (s) 'sess-1))
+                               (cons 'live? (lambda (id) #t))
+                               (cons 'prompt (lambda (a b c) 'done))
+                               (cons 'cancel (lambda (a) 'cancelled))
+                               (cons 'close (lambda (a) 'closed))
+                               (cons 'delete (lambda (a) #t))
+                               (cons 'select-model (lambda (a b c d) #t))))))
+    (catch #t
+      (lambda () (config-set bare 'llm 'model "m2") #f)
+      (lambda (k . a) #t))))
+
+
 
 ;;; ---------------------------------------------------------------------------
 ;;; protocol-direct — the harness's own wire (protocol.md)
