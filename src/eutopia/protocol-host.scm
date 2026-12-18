@@ -13,6 +13,7 @@
   #:export (make-protocol-host host-restart
             ensure-session prompt cancel close-session list-sessions
             delete-session rewind fork select-model history models
+            config-describe config-set
             host-mapping mapping-internal mapping-created mapping-activity
             host-adapters register-adapter! find-adapter
             make-adapter register-ui-client! ui-client? adapter? adapter-id
@@ -613,6 +614,24 @@ is capped at 500; ORDER is `latest` (the default) or `oldest`. A stale cursor an
       ((backend-op h 'models))
       '()))
 
+(define (config-describe h)
+  "The deployment's configuration, as the data a surface shows (protocol.md §Configuration).
+
+   A backend that carries no configuration answers (): the deployment has none to describe,
+   which is not an error."
+  (if (assq 'config-describe (host-backend h))
+      ((backend-op h 'config-describe))
+      '()))
+
+(define (config-set h component field value)
+  "Change one field of one component's configuration, and answer the field's new value.
+
+   The write is the document's, whole and atomic (a deployment whose config-editor refuses the
+   value leaves the document unchanged rather than half-written)."
+  (if (assq 'config-set (host-backend h))
+      ((backend-op h 'config-set) component field value)
+      (error "protocol-host: the backend has no config-set")))
+
 (define (select-model h session-id provider model . reasoning)
   "\"All three values are required\" — reasoning is optional: omitted, the deployment
 default is used."
@@ -750,7 +769,18 @@ default is used."
                      ;; does not is a deployment that offers none.
                      (if (memq 'models (map car (source)))
                          (catch #t (lambda () ((op 'models))) (lambda (k . a) '()))
-                         '()))))))
+                         '())))
+     ;; protocol.md §Configuration: the deployment's configuration as data. A source that does
+     ;; not carry one answers (): nothing to describe, not an error.
+     (cons 'config-describe (lambda ()
+                              (if (memq 'config-describe (map car (source)))
+                                  (catch #t (lambda () ((op 'config-describe)))
+                                           (lambda (k . a) '()))
+                                  '())))
+     (cons 'config-set (lambda (component field value)
+                         (if (memq 'config-set (map car (source)))
+                             ((op 'config-set) component field value)
+                             (error "protocol-host: the session source has no config-set")))))))
 
 (define (protocol-host-service host)
   "What a consumer of this component may call: the host itself, by the operations it offers."
@@ -769,6 +799,8 @@ default is used."
         (cons 'history (lambda (session-id cursor limit order)
                          (history host session-id cursor limit order)))
         (cons 'models (lambda () (models host)))
+        (cons 'config-describe (lambda () (config-describe host)))
+        (cons 'config-set (lambda (component field value) (config-set host component field value)))
         (cons 'host host)))
 
 (define (protocol-host-effect-body ctx config)

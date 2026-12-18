@@ -151,7 +151,11 @@
 ;;; shape), and each name is the host operation the document says it is.
 
 (define (param params name default)
-  (let ((p (and (list? params) (assq name params))))
+  ;; A JSON object's keys are strings (json-string->scm); a caller may also hand a symbol.
+  ;; Either spelling names the same parameter.
+  (let ((p (and (list? params)
+                (or (assoc name params)
+                    (assq (string->symbol name) params)))))
     (if p (cdr p) default)))
 
 (define (lookup host protocol external)
@@ -205,6 +209,11 @@
    ((string=? method "session/rewind")
     (wire (rewind host 'protocol (param params "session" #f) (param params "at" #f)
                   (param params "text" ""))))
+   ((string=? method "config/describe")
+    (wire (config-describe host)))
+   ((string=? method "config/set")
+    (wire (config-set host (param params "component" #f)
+                      (param params "field" #f) (param params "value" #f))))
    (else (error "protocol-direct: no such method" method))))
 
 ;;; ---------------------------------------------------------------------------
