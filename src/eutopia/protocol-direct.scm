@@ -17,6 +17,7 @@
   #:use-module (sxml simple)
   #:use-module (eutopia cordis)
   #:use-module (eutopia protocol-host)
+  #:use-module (eutopia base64)
   #:export (component-provides component-version
             make-direct-serving
             direct-dispatch direct-serve
@@ -62,10 +63,21 @@
         (else value)))
 
 (define (wire-object alist)
-  "An alist as elements: each key an element named in kebab-case, its value its content."
+  "An alist as elements: each key an element named in kebab-case, its value its content.
+   A field may be a dotted pair (key . value) or a list (key value); the value is the one
+   child either way."
   (map (lambda (p)
-         (list (string->symbol (kebab (car p))) (wire (cdr p))))
+         (list (string->symbol (kebab (car p)))
+               (wire (if (and (pair? (cdr p)) (null? (cddr p)))
+                         (cadr p)
+                         (cdr p)))))
        alist))
+
+(define (service-ref service key)
+  "The operation KEY of SERVICE. A service is a list whose car is 'service and whose cdr
+   is an alist of (key . procedure)."
+  (let ((p (assq key (cdr service))))
+    (if p (cdr p) (error "service has no operation" key))))
 
 (define (wire value)
   "HOST VALUE as SXML content, per protocol.md §Transport."
@@ -135,9 +147,10 @@
 ;;; record.
 
 (define-record-type <serving>
-  (make-direct-serving host in out id)
+  (make-direct-serving host in out id attachments)
   direct-serving?
   (host serving-host)
+  (attachments serving-attachments)
   (in serving-in)
   (out serving-out)
   ;; The holder this connection writes under: a fresh name per served connection, so two
@@ -219,11 +232,14 @@
 (define (param params name default)
   ;; A message's parameter is a child element: (name value). NAME is the element name
   ;; the document writes, kebab-case; a caller may also hand the CamelCase spelling.
+  ;; The value is the element's single child (a string), or its children as a list.
   (let* ((sym (string->symbol (kebab name)))
          (p (and (list? params)
                  (or (assq sym params)
                      (assoc name params)))))
-    (if p (cdr p) default)))
+    (cond ((not p) default)
+          ((and (pair? (cdr p)) (null? (cddr p))) (cadr p))
+          (else (cdr p)))))
 
 (define (lookup host protocol external)
   "The session for an external key: the host's mapping, or `ensure-session` to create it."
@@ -282,6 +298,50 @@ name, kebab-case: `session-prompt` for a method the document names `session/prom
    ((string=? method "config-set")
     (wire (config-set host (param params "component" #f)
                       (param params "field" #f) (param params "value" #f))))
+   ;; attachments: the bytes travel in chunks on this stream; a message names a reference.
+   ((string=? method "attachment-open")
+    (let ((att (serving-attachments serving)))
+      (unless att (error "protocol-direct: this deployment has no attachment service"))
+      (wire ((service-ref att 'upload-open)
+             (list 'media-type (string->symbol (param params "media-type" "text/plain")))
+             (list 'bytes (param params "bytes" 0))))))
+   ((string=? method "attachment-chunk")
+    (let ((att (serving-attachments serving)))
+      (unless att (error "protocol-direct: this deployment has no attachment service"))
+      (wire ((service-ref att 'upload-chunk)
+             (list 'upload-id (param params "upload-id" #f))
+             (list 'index (string->number (param params "index" "0")))
+             (list 'data (base64-decode (param params "data" "")))))))
+   ((string=? method "attachment-status")
+    (let ((att (serving-attachments serving)))
+      (unless att (error "protocol-direct: this deployment has no attachment service"))
+      (wire ((service-ref att 'upload-status)
+             (list 'upload-id (param params "upload-id" #f))))))
+   ((string=? method "attachment-abort")
+    (let ((att (serving-attachments serving)))
+      (unless att (error "protocol-direct: this deployment has no attachment service"))
+      (wire ((service-ref att 'upload-abort)
+             (list 'upload-id (param params "upload-id" #f))))))
+   ((string=? method "attachment-commit")
+    (let ((att (serving-attachments serving)))
+      (unless att (error "protocol-direct: this deployment has no attachment service"))
+      (wire ((service-ref att 'upload-commit)
+             (list 'upload-id (param params "upload-id" #f))
+             (list 'digest (param params "digest" #f))))))
+   ((string=? method "attachment-get")
+    (let* ((att (serving-attachments serving))
+           (id (param params "id" #f))
+           (offset (string->number (param params "offset" "0")))
+           (length (param params "length" #f)))
+      (unless att (error "protocol-direct: this deployment has no attachment service"))
+      (let* ((bytes ((service-ref att 'read) (list 'id id)))
+             (total (string-length bytes))
+             (from (if offset (min offset total) 0))
+             (slice (if length
+                        (substring bytes from (min (+ from (string->number length)) total))
+                        (substring bytes from total))))
+        (wire (list (cons 'data (base64-encode slice))
+                    (cons 'bytes total))))))
    (else (error "protocol-direct: no such method" method))))
 
 ;;; ---------------------------------------------------------------------------
@@ -519,9 +579,10 @@ document carrying an id and a result child is a client's answer to a server requ
 ;;; The component
 ;;; ---------------------------------------------------------------------------
 
-(define (protocol-direct-service host in out)
-  "What a consumer of this component may call: the serving over HOST on a connection."
-  (let ((serving (make-direct-serving host in out (fresh-holder))))
+(define* (protocol-direct-service host in out #:optional attachments)
+  "What a consumer of this component may call: the serving over HOST on a connection.
+   ATTACHMENTS is the eutopia-attachment service, when the deployment has one."
+  (let ((serving (make-direct-serving host in out (fresh-holder) attachments)))
     (list 'service
           (cons 'serving serving)
           (cons 'serve (lambda () (direct-serve serving in out)))
@@ -534,11 +595,14 @@ document carrying an id and a result child is a client's answer to a server requ
           (cons 'out out))))
 
 (define (protocol-direct-effect-body ctx config)
-  "The effect body: the direct wire over the host on the context."
-  (let ((host-service (ctx-ref/unchecked ctx 'eutopia-protocol-host #f)))
+  "The effect body: the direct wire over the host on the context. The attachment service,
+   when the deployment loads one, is read by key and handed to the serving."
+  (let ((host-service (ctx-ref/unchecked ctx 'eutopia-protocol-host #f))
+        (attachments (ctx-ref/unchecked ctx 'eutopia-attachment #f)))
     (unless host-service
       (error "protocol-direct: no protocol host on the context"))
     (let ((host (let ((p (assq 'host (cdr host-service)))) (and p (cdr p)))))
       (ctx-provide ctx 'eutopia-protocol-direct
-                   (protocol-direct-service host (current-input-port) (current-output-port)))
+                   (protocol-direct-service host (current-input-port) (current-output-port)
+                                            attachments))
       host)))

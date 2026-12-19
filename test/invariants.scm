@@ -990,6 +990,46 @@
            #t))))
 
 
+;; protocol.md §Attachments: an attachment travels as chunks on the same stream, base64; a
+;; message carries a reference, not bytes. A fake attachment service stands in here.
+(define (fake-attachment-service)
+  (list 'service
+        (cons 'upload-open (lambda fields
+                             (list (list 'upload-id "up-1") (list 'chunk-size 1024))))
+        (cons 'upload-chunk (lambda fields
+                              (list (list 'index (cadr (assq 'index fields))))))
+        (cons 'upload-status (lambda fields (list (cons 'received '(0 1)))))
+        (cons 'upload-abort (lambda fields #t))
+        (cons 'upload-commit (lambda fields
+                               (list (list 'id "att-1") (list 'media-type "text/plain")
+                                     (list 'bytes 10) (list 'digest "d"))))
+        (cons 'read (lambda fields "helloworld"))))
+
+(check-that "an attachment uploads in chunks and a message carries its reference"
+  (let* ((out (open-output-string))
+         (in (open-input-string
+              (string-append
+               "<hello id=\"20261219_a3f19c2b7c4d8e9f\">"
+               "<protocol>0.0.1</protocol><kind>ui-server</kind>"
+               "<capabilities><item>streaming</item></capabilities></hello>"
+               "<attachment-open id=\"20261219_a3f19c2b7c4d8e9f\">"
+               "<media-type>text/plain</media-type><bytes>10</bytes></attachment-open>"
+               "<attachment-chunk id=\"20261219_a3f19c2b7c4d8e9f\">"
+               "<upload-id>up-1</upload-id><index>0</index>"
+               "<data>aGVsbG8=</data></attachment-chunk>"
+               "<attachment-commit id=\"20261219_a3f19c2b7c4d8e9f\">"
+               "<upload-id>up-1</upload-id><digest>d</digest>"
+               "</attachment-commit>")))
+         (h (fresh-host))
+         (serving (direct-serve (make-direct-serving h in out "test-conn"
+                                                     (fake-attachment-service))
+                                in out)))
+    (let ((text (get-output-string out)))
+      (and (if (string-contains text "<upload-id>up-1</upload-id>") #t #f)
+           (if (string-contains text "<id>att-1</id>") #t #f)
+           #t))))
+
+
 (check-that "a text delta is a message update carrying seq and a message-id"
   (let* ((out (open-output-string))
          (h (fresh-host))
