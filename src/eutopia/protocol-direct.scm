@@ -21,6 +21,7 @@
             make-direct-serving
             direct-dispatch direct-serve
             direct-write-update direct-write-request direct-notifier
+            direct-write-capability-refresh
             new-id id-valid?
             protocol-direct-effect-body protocol-direct-service))
 
@@ -325,6 +326,14 @@ name, kebab-case: `session-prompt` for a method the document names `session/prom
       `(session-update (@ (xmlns ,*namespace*)) ,@frame))
      (serving-out serving))
     (force-output (serving-out serving))))
+
+(define (direct-write-capability-refresh serving)
+  "The `capability-refresh` notification: the server's capability set has changed, so the
+   client sends hello again (protocol.md §Handshake)."
+  (display
+   (sxml->text `(capability-refresh (@ (xmlns ,*namespace*))))
+   (serving-out serving))
+  (force-output (serving-out serving)))
 
 (define (direct-notifier serving session-id)
   "The writer a deployment's event sink calls for SESSION-ID: one session/update per event.

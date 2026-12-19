@@ -980,6 +980,16 @@
                 (if (string-contains (get-output-string out) "invalid-argument") #t #f)))))
 
 
+(check-that "a capability-refresh is written when the server's set has changed"
+  (let* ((out (open-output-string))
+         (h (fresh-host))
+         (serving (direct-serving-of h (open-input-string "") out)))
+    (direct-write-capability-refresh serving)
+    (let ((text (get-output-string out)))
+      (and (if (string-contains text "<capability-refresh") #t #f)
+           #t))))
+
+
 (check-that "a text delta is a message update carrying seq and a message-id"
   (let* ((out (open-output-string))
          (h (fresh-host))
