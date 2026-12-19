@@ -10,6 +10,7 @@
 (define-module (eutopia protocol-direct)
   #:use-module (srfi srfi-1)
   #:use-module (srfi srfi-9)
+  #:use-module (srfi srfi-19)
   #:use-module (ice-9 format)
   #:use-module (ice-9 rdelim)
   #:use-module (ice-9 textual-ports)
@@ -20,6 +21,7 @@
             make-direct-serving
             direct-dispatch direct-serve
             direct-write-update direct-write-request direct-notifier
+            new-id id-valid?
             protocol-direct-effect-body protocol-direct-service))
 
 (define (component-provides) '(eutopia-protocol-direct))
@@ -142,7 +144,8 @@
   (id serving-id)
   (seq serving-seq set-serving-seq!)       ; (session-id . next) pairs
   (attached serving-attached0 set-serving-attached!)   ; the session ids this connection is on
-  (greeted serving-greeted0 set-serving-greeted!))     ; has a hello been answered?
+  (greeted serving-greeted0 set-serving-greeted!)      ; has a hello been answered?
+  (reqids serving-reqids0 set-serving-reqids!))        ; wire-id -> host-id for our requests
 
 (define (serving-greeted? serving) (and (serving-greeted0 serving) #t))
 
@@ -296,12 +299,16 @@ name, kebab-case: `session-prompt` for a method the document names `session/prom
   (string-append "direct-" (number->string connection-counter)))
 
 
-(define (direct-write-request id kind payload connection)
-  "The XML document of one `session-request`, written to CONNECTION's output."
-  (let ((out (cadr connection)))
+(define (direct-write-request serving hid kind payload connection)
+  "The XML document of one `session-request`, written to CONNECTION's output.
+   The id on the wire is a protocol id; HID (the host's own id) is what an answer is
+   settled against, so the two are remembered against each other on the serving."
+  (let* ((wid (new-id))
+         (out (cadr connection)))
+    (set-serving-reqids! serving (cons (cons wid hid) (or (serving-reqids0 serving) '())))
     (display
      (sxml->text
-      `(session-request (@ (id ,id) (xmlns ,*namespace*))
+      `(session-request (@ (id ,wid) (xmlns ,*namespace*))
                         (kind ,(symbol->string kind))
                         (request ,(host-wire-payload payload))))
      out)
@@ -326,6 +333,43 @@ A notification carries no id: the client does not reply to one."
     (direct-write-update serving session-id event)))
 
 (define *protocol-version* "0.0.1")
+
+;;; An id is <YYYYMMDD>_<16 hex>: the UTC date, an underscore, sixteen hex digits
+;;; (protocol.md §Transport).
+
+(define (new-id)
+  "A fresh protocol id: the UTC date, an underscore, sixteen hex digits."
+  (let* ((d (current-date 0))
+         (day (string-pad (number->string (date-year d)) 4 #\0))
+         (mon (string-pad (number->string (date-month d)) 2 #\0))
+         (dom (string-pad (number->string (date-day d)) 2 #\0))
+         (hex "0123456789abcdef"))
+    (let loop ((n 16) (acc '()))
+      (if (zero? n)
+          (string-append day mon dom "_" (list->string acc))
+          (loop (- n 1) (cons (string-ref hex (random 16)) acc))))))
+
+(define (id-valid? s)
+  "Whether S is an id: <YYYYMMDD>_<16 hex>."
+  (and (string? s)
+       (= (string-length s) (%id-length))
+       (char=? (string-ref s 8) #\_)
+       (let loop ((i 0))
+         (cond ((= i 8) (hex-loop s 9 16))
+               ((char-numeric? (string-ref s i)) (loop (+ i 1)))
+               (else #f)))))
+
+(define (%id-length) 25)
+
+(define (hex-loop s i n)
+  "Whether all N characters of S starting at I are lowercase hex digits."
+  (if (zero? n)
+      #t
+      (let ((c (string-ref s i)))
+        (if (or (char-numeric? c)
+                (and (char>=? c #\a) (char<=? c #\f)))
+            (hex-loop s (+ i 1) (- n 1))
+            #f))))
 
 (define (list-item-values children name)
   "The text of every <item> child of the element called NAME (a list is repeated <item>s)."
@@ -395,9 +439,26 @@ document carrying an id and a result child is a client's answer to a server requ
                (children (if has-attrs? (cddr doc) (cdr doc)))
                (answer (assq 'result children)))
           (cond
+           ;; An id must have the protocol's shape: <YYYYMMDD>_<16 hex>.
+           ((and id (not (id-valid? id)))
+            (display
+             (sxml->text
+              (list (string->symbol name)
+                    (list '@ (list 'id id) (list 'xmlns *namespace*))
+                    (list 'error
+                          (list (list 'code "invalid-argument")
+                                (list 'message "id is not <YYYYMMDD>_<16 hex>")))))
+             out)
+            (force-output out))
            ;; An answer settles a pending request; it is not dispatched as a method.
            ((and id answer)
-            (host-settle! (serving-host serving) id (cadr answer)))
+            (let* ((rid (assoc id (or (serving-reqids0 serving) '())))
+                   (hid (if rid (cdr rid) id)))
+              (host-settle! (serving-host serving) hid (cadr answer))
+              (when rid
+                (set-serving-reqids! serving
+                                     (remove (lambda (p) (equal? (car p) id))
+                                             (serving-reqids0 serving))))))
            ;; hello: the first message on a connection; answered with the server's own, and
            ;; accepted again at any time to renegotiate.
            ((string=? name "hello")
@@ -458,7 +519,8 @@ document carrying an id and a result child is a client's answer to a server requ
           (cons 'write-update (lambda (session-id event)
                                 (direct-write-update serving session-id event)))
           (cons 'notifier (lambda (session-id) (direct-notifier serving session-id)))
-          (cons 'write-request direct-write-request)
+          (cons 'write-request (lambda (id kind payload connection)
+                                (direct-write-request serving id kind payload connection)))
           (cons 'in in)
           (cons 'out out))))
 

@@ -961,6 +961,25 @@
            #t))))
 
 
+(check-that "an id is <YYYYMMDD>_<16 hex>, and an off-shape id is refused"
+  (let* ((good (new-id))
+         (out (open-output-string))
+         (in (open-input-string
+              (string-append
+               "<hello id=\"20261219_a3f19c2b7c4d8e9f\">"
+               "<protocol>0.0.1</protocol><kind>ui-server</kind>"
+               "<capabilities><item>streaming</item></capabilities></hello>"
+               "<session-list id=\"not-an-id\"/>")))
+         (h (fresh-host))
+         (serving (direct-serving-of h in out)))
+    (and (id-valid? good)
+         (string=? (substring good 8 9) "_")
+         (= (string-length good) 25)
+         (not (id-valid? "not-an-id"))
+         (begin (direct-serve serving in out)
+                (if (string-contains (get-output-string out) "invalid-argument") #t #f)))))
+
+
 (check-that "a text delta is a message update carrying seq and a message-id"
   (let* ((out (open-output-string))
          (h (fresh-host))
