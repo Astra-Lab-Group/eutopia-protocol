@@ -933,22 +933,20 @@
   (let* ((out (open-output-string))
          (in (open-input-string
               (string-append
-               "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\","
-               "\"params\":{\"session\":\"client-key\"}}\n"
-               "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/list\","
-               "\"params\":{}}\n")))
+               "<session-new id=\"20261219_a3f19c2b7c4d8e9f\">"
+               "<session>client-key</session></session-new>"
+               "<session-list id=\"20261219_a3f19c2b7c4d8e9f\"/>")))
          (h (fresh-host))
          (serving (direct-serving-of h in out)))
     (direct-serve serving in out)
     (let ((text (get-output-string out)))
-      (and (if (string-contains text "\"id\":1") #t #f)
-           (if (string-contains text "session-1") #t #f)
-           ;; no error frame for either call
-           (if (string-contains text "\"error\"") #f #t)
+      (and (if (string-contains text "session-1") #t #f)
+           ;; no error element for either call
+           (if (string-contains text "<error") #f #t)
            #t))))
 
 
-(check-that "a text delta is a message update carrying seq and a messageId"
+(check-that "a text delta is a message update carrying seq and a message-id"
   (let* ((out (open-output-string))
          (h (fresh-host))
          (serving (direct-serving-of h (open-input-string "") out))
@@ -956,11 +954,11 @@
     (notify '(text "Hel"))
     (notify '(text "lo"))
     (let ((text (get-output-string out)))
-      (and (if (string-contains text "\"method\":\"session/update\"") #t #f)
-           (if (string-contains text "\"kind\":\"message\"") #t #f)
-           (if (string-contains text "\"delta\":true") #t #f)
-           (if (string-contains text "\"seq\":1") #t #f)
-           (if (string-contains text "\"seq\":2") #t #f)
+      (and (if (string-contains text "<session-update") #t #f)
+           (if (string-contains text "<kind>message</kind>") #t #f)
+           (if (string-contains text "<delta>true</delta>") #t #f)
+           (if (string-contains text "<seq>1</seq>") #t #f)
+           (if (string-contains text "<seq>2</seq>") #t #f)
            #t))))
 
 

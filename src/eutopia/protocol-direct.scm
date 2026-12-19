@@ -12,7 +12,8 @@
   #:use-module (srfi srfi-9)
   #:use-module (ice-9 format)
   #:use-module (ice-9 rdelim)
-  #:use-module (json)
+  #:use-module (ice-9 textual-ports)
+  #:use-module (sxml simple)
   #:use-module (eutopia cordis)
   #:use-module (eutopia protocol-host)
   #:export (component-provides component-version
@@ -28,42 +29,99 @@
 ;;; The wire
 ;;; ---------------------------------------------------------------------------
 ;;;
-;;; protocol.md §Transport: "JSON-RPC 2.0, one message per line." §Updates: "Every
-;;; session/update is a named object, not a positional list, and carries seq, a number that
-;;; increases within a session." The host's values are records and lists; `wire` is the one
-;;; place the two meet, as it is in protocol-acp.
+;;; protocol.md §Transport: a message is one XML document; the method's name is its element,
+;;; `id` the only attribute, every parameter and result field a child element (kebab-case).
+;;; A nested value is elements too: an object is elements named by its keys, a list is
+;;; repeated <item> elements, a scalar is its text.
+;;;
+;;; The document declares the vocabulary's namespace on its root; xml->sxml prefixes every
+;;; element name with the URI, so the reader strips it and the writer adds it.
+
+(define *namespace* "https://eutopia.harness/ui-protocol/v0.0.1")
+
+(define (kebab name)
+  "A field name as the element name the document writes: camelCase to kebab-case."
+  (let* ((s (if (symbol? name) (symbol->string name) name))
+         (out '()))
+    (string-for-each
+     (lambda (c)
+       (if (char-upper-case? c)
+           (set! out (cons (char-downcase c) (cons #\- out)))
+           (set! out (cons c out))))
+     s)
+    (list->string (reverse out))))
+
+(define (wire-value value)
+  "A host scalar as the wire writes it: text, a number as its digits, a boolean as true/false."
+  (cond ((string? value) value)
+        ((number? value) (number->string value))
+        ((boolean? value) (if value "true" "false"))
+        (else value)))
 
 (define (wire-object alist)
-  "An alist as a JSON object: string keys, each value wired."
+  "An alist as elements: each key an element named in kebab-case, its value its content."
   (map (lambda (p)
-         (cons (if (symbol? (car p)) (symbol->string (car p)) (car p))
-               (wire (cdr p))))
+         (list (string->symbol (kebab (car p))) (wire (cdr p))))
        alist))
 
 (define (wire value)
+  "HOST VALUE as SXML content, per protocol.md §Transport."
   (cond ((session-id? value) (symbol->string (session-id-value value)))
         ((turn-result? value) (symbol->string (turn-result-state value)))
         ((host-claim-refusal? value)
          ;; session-ownership.md: a refusal is machine-readable — the client branches on
-         ;; `session-not-owned`, not on a sentence.
-         (list (cons "reason" "session-not-owned")
-               (cons "session" (symbol->string (host-claim-refusal-session value)))
-               (cons "holder" (symbol->string (host-claim-refusal-holder value)))
-               (cons "since" (host-claim-refusal-since value))
-               (cons "message" (host-claim-refusal-message value))))
+         ;; the reason in `data`, not on a sentence. The code is `aborted`.
+         (list (list 'reason "session-not-owned")
+               (list 'session (symbol->string (host-claim-refusal-session value)))
+               (list 'holder (symbol->string (host-claim-refusal-holder value)))
+               (list 'since (host-claim-refusal-since value))
+               (list 'message (host-claim-refusal-message value))))
         ((and (pair? value) (not (list? value)))
-         (list (cons (wire (car value)) (wire (cdr value)))))
-        ;; An alist: pairs whose car is a symbol or a string — a JSON object.
+         (list (list (wire-value (car value)) (wire-value (cdr value)))))
+        ;; An alist: pairs whose car is a symbol or a string.
         ((and (list? value) (pair? value)
               (every (lambda (p) (and (pair? p)
                                       (or (symbol? (car p)) (string? (car p)))))
                      value))
          (wire-object value))
-        ;; Anything else that is a list is an array.
-        ((vector? value) (list->vector (map wire (vector->list value))))
-        ((list? value) (list->vector (map wire value)))
+        ((vector? value) (map (lambda (v) (list 'item (wire v))) (vector->list value)))
+        ((list? value) (map (lambda (v) (list 'item (wire v))) value))
         ((symbol? value) (symbol->string value))
-        (else value)))
+        (else (wire-value value))))
+
+(define (sxml->text sxml)
+  "SXML as the XML text the wire writes, one complete document."
+  (let ((out (open-output-string)))
+    (sxml->xml sxml out)
+    (get-output-string out)))
+
+(define (strip-namespace sxml)
+  "Strip this vocabulary's namespace prefix from every element name xml->sxml produced.
+   The prefix is the URI followed by a colon; an element with no prefix is left alone."
+  (define (strip-name n)
+    (if (symbol? n)
+        (let* ((s (symbol->string n))
+               (pre (string-append *namespace* ":")))
+          (if (string-prefix? pre s)
+              (string->symbol (substring s (string-length pre)))
+              n))
+        n))
+  (define (walk x)
+    (cond ((not (pair? x)) x)
+          ((eq? (car x) '@) x)
+          (else (cons (strip-name (car x)) (map walk (cdr x))))))
+  (map walk (if (and (pair? sxml) (eq? (car sxml) '*TOP*)) (cdr sxml) (list sxml))))
+
+(define (read-document port)
+  "One complete document from PORT as a stripped SXML element, or #eof.
+   xml->sxml stops at the root element's close, so a stream of documents reads one at a time.
+   An empty input is #eof, not a parser error."
+  (if (eof-object? (lookahead-char port))
+      the-eof-object
+      (let ((doc (xml->sxml port #:trim-whitespace? #t)))
+        (if (eof-object? doc)
+            doc
+            (car (strip-namespace doc))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; A serving: the connection's identity, its sequence, and what it is attached to
@@ -122,25 +180,26 @@
         (else '())))
 
 (define (wire-update serving event message-id)
-  "One event as a named object with `seq` (protocol.md §Updates). A text delta is a
-`message` with `delta: true` and a `messageId`; anything else is named by its event kind."
+  "One event as the children of a `session-update` element (protocol.md §Updates).
+   A text delta is a `message` with `delta` true and a `message-id`; anything else is
+   named by its event kind."
   (let* ((kind (event-kind event))
          (body (event-body event))
          (named (cond
                  ((eq? kind 'text)
-                  (list (cons "kind" "message")
-                        (cons "role" "assistant")
-                        (cons "text" (if (pair? body) (car body) ""))
-                        (cons "messageId" message-id)
-                        (cons "delta" #t)))
+                  (list (list 'kind "message")
+                        (list 'role "assistant")
+                        (list 'text (if (pair? body) (car body) ""))
+                        (list 'message-id message-id)
+                        (list 'delta "true")))
                  (else
-                  (append (list (cons "kind" (symbol->string (or kind 'event))))
+                  (append (list (list 'kind (symbol->string (or kind 'event))))
                           (if (and (pair? body) (list? body) (every pair? body))
                               (wire body)
-                              (list (cons "value" (wire (if (pair? body)
+                              (list (list 'value (wire (if (pair? body)
                                                             (if (pair? (cdr body)) body (car body))
                                                             "")))))))))
-         (named (if (assq "seq" named) named (cons (cons "seq" 0) named))))
+         (named (if (assq 'seq named) named (cons (list 'seq 0) named))))
     named))
 
 ;;; ---------------------------------------------------------------------------
@@ -151,11 +210,12 @@
 ;;; shape), and each name is the host operation the document says it is.
 
 (define (param params name default)
-  ;; A JSON object's keys are strings (json-string->scm); a caller may also hand a symbol.
-  ;; Either spelling names the same parameter.
-  (let ((p (and (list? params)
-                (or (assoc name params)
-                    (assq (string->symbol name) params)))))
+  ;; A message's parameter is a child element: (name value). NAME is the element name
+  ;; the document writes, kebab-case; a caller may also hand the CamelCase spelling.
+  (let* ((sym (string->symbol (kebab name)))
+         (p (and (list? params)
+                 (or (assq sym params)
+                     (assoc name params)))))
     (if p (cdr p) default)))
 
 (define (lookup host protocol external)
@@ -165,13 +225,14 @@
         (ensure-session host protocol external))))
 
 (define (direct-dispatch serving method params)
-  "One protocol method, as the host operation it names."
+  "One protocol method, as the host operation it names. METHOD is the message's element
+name, kebab-case: `session-prompt` for a method the document names `session/prompt`."
   (define host (serving-host serving))
   (define (sid params) (lookup host 'protocol (param params "session" #f)))
   (cond
-   ((string=? method "session/new")
+   ((string=? method "session-new")
     (wire (ensure-session host 'protocol (param params "session" #f))))
-   ((string=? method "session/attach")
+   ((string=? method "session-attach")
     (let* ((session (sid params))
            (cursor (param params "cursor" #f))
            (limit (param params "limit" 100))
@@ -182,10 +243,10 @@
                                                          (serving-out serving)))
       (set-serving-attached! serving (cons (session-id-value session) (serving-attached serving)))
       (wire (history host session cursor limit order))))
-   ((string=? method "session/history")
+   ((string=? method "session-history")
     (wire (history host (sid params) (param params "cursor" #f)
                    (param params "limit" 100) (param params "order" 'latest))))
-   ((string=? method "session/prompt")
+   ((string=? method "session-prompt")
     (let* ((session (sid params))
            (text (param params "text" ""))
            (mode (param params "mode" #f))
@@ -193,25 +254,25 @@
                                    (cons 'mode (if (string? mode) (string->symbol mode) mode)))
                         (list (cons 'holder (serving-id serving))))))
       (wire (prompt host session text options))))
-   ((string=? method "session/cancel")
+   ((string=? method "session-cancel")
     (wire (cancel host (sid params) (list (cons 'holder (serving-id serving))))))
-   ((string=? method "session/close")
+   ((string=? method "session-close")
     (wire (close-session host (sid params))))
-   ((string=? method "session/list")
+   ((string=? method "session-list")
     (wire (list-sessions host 'protocol #t)))
-   ((string=? method "session/models")
+   ((string=? method "session-models")
     (wire (models host)))
-   ((string=? method "session/select-model")
+   ((string=? method "session-select-model")
     (wire (select-model host (sid params) (param params "provider" #f)
                         (param params "model" #f) (param params "reasoning" #f))))
-   ((string=? method "session/fork")
+   ((string=? method "session-fork")
     (wire (fork host 'protocol (param params "session" #f) (param params "at" #f))))
-   ((string=? method "session/rewind")
+   ((string=? method "session-rewind")
     (wire (rewind host 'protocol (param params "session" #f) (param params "at" #f)
                   (param params "text" ""))))
-   ((string=? method "config/describe")
+   ((string=? method "config-describe")
     (wire (config-describe host)))
-   ((string=? method "config/set")
+   ((string=? method "config-set")
     (wire (config-set host (param params "component" #f)
                       (param params "field" #f) (param params "value" #f))))
    (else (error "protocol-direct: no such method" method))))
@@ -231,31 +292,28 @@
   (set! connection-counter (+ connection-counter 1))
   (string-append "direct-" (number->string connection-counter)))
 
+
 (define (direct-write-request id kind payload connection)
-  "The wire frame of one `session/request`, written to CONNECTION's output."
+  "The XML document of one `session-request`, written to CONNECTION's output."
   (let ((out (cadr connection)))
-    (display (scm->json-string
-              `(("jsonrpc" . "2.0")
-                ("id" . ,id)
-                ("method" . "session/request")
-                ("params" . (("kind" . ,(symbol->string kind))
-                             ("request" . ,(scm->json-string (host-wire-payload payload)))))))
-             out)
-    (newline out)
+    (display
+     (sxml->text
+      `(session-request (@ (id ,id) (xmlns ,*namespace*))
+                        (kind ,(symbol->string kind))
+                        (request ,(host-wire-payload payload))))
+     out)
     (force-output out)))
 
 (define (direct-write-update serving session-id event)
-  "One event as a `session/update` notification on this connection's output, with `seq`."
+  "One event as a `session-update` document on this connection's output, with `seq`."
   (let* ((n (next-seq! serving session-id))
          (frame (wire-update serving event (next-message-id!)))
-         (frame (cons (cons "seq" n)
-                      (filter (lambda (p) (not (equal? (car p) "seq"))) frame))))
-    (display (scm->json-string
-              `(("jsonrpc" . "2.0")
-                ("method" . "session/update")
-                ("params" . ,frame)))
-             (serving-out serving))
-    (newline (serving-out serving))
+         (frame (cons (list 'seq n)
+                      (filter (lambda (p) (not (equal? (car p) 'seq))) frame))))
+    (display
+     (sxml->text
+      `(session-update (@ (xmlns ,*namespace*)) ,@frame))
+     (serving-out serving))
     (force-output (serving-out serving))))
 
 (define (direct-notifier serving session-id)
@@ -265,54 +323,57 @@ A notification carries no id: the client does not reply to one."
     (direct-write-update serving session-id event)))
 
 (define (direct-reply serving method params id)
-  "The JSON-RPC frame answering one method call: its result, or an error when the host
-refused or raised."
+  "The XML document answering one method call: the method's element with the request's id
+as its attribute and a `<result>` or `<error>` child."
   (catch #t
     (lambda ()
       (let ((value (direct-dispatch serving method (or params '()))))
-        (if (and (pair? value) (assoc-ref value "reason"))
-            (list (cons "jsonrpc" "2.0") (cons "id" id)
-                  (cons "error" (list (cons "code" -32001)
-                                      (cons "message" (assoc-ref value "message"))
-                                      (cons "data" value))))
-            (list (cons "jsonrpc" "2.0") (cons "id" id) (cons "result" value)))))
+        (if (and (pair? value) (assq 'reason value))
+            (cons 'error (list (list 'code "aborted")
+                               (list 'message (cdr (assq 'message value)))
+                               (list 'data value)))
+            (cons 'result value))))
     (lambda (key . args)
-      (list (cons "jsonrpc" "2.0") (cons "id" id)
-            (cons "error" (list (cons "code" -32603)
-                                (cons "message" (format #f "~a: ~a" key args))))))))
+      (cons 'error (list (list 'code "internal")
+                         (list 'message (format #f "~a: ~a" key args)))))))
 
 (define* (direct-serve serving #:optional (in (current-input-port)) (out (current-output-port)))
-  "Serve one direct connection until its input ends."
+  "Serve one direct connection until its input ends. One message is one XML document; a
+document carrying an id and a result child is a client's answer to a server request."
   (let loop ()
-    (let ((line (read-line in)))
+    (let ((doc (catch #t (lambda () (read-document in)) (lambda (key . args) #f))))
       (cond
-       ((eof-object? line)
+       ((eof-object? doc)
         ;; A connection that ended is no longer attached to anything.
         (for-each (lambda (session-id)
                     (host-detach! (serving-host serving) session-id (serving-id serving)))
                   (serving-attached serving)))
+       ((not doc)
+        ;; Not a document: the parser did not consume it. Drop a line so the loop advances.
+        (read-line in)
+        (loop))
        (else
-        (unless (string-null? (string-trim-both line))
-          (let* ((request (catch #t
-                            (lambda () (json-string->scm line))
-                            (lambda (key . args) #f)))
-                 (id (and (list? request) (assoc-ref request "id")))
-                 (method (and (list? request) (assoc-ref request "method")))
-                 (params (and (list? request) (assoc-ref request "params")))
-                 (is-answer (and (list? request) id (not method)
-                                 (let ((pid (if (string? id) id (number->string id))))
-                                   (host-settle! (serving-host serving) pid
-                                                 (assoc-ref request "result"))
-                                   #t))))
-            (unless is-answer
-              (let ((reply (direct-reply serving method params id)))
-                (display (scm->json-string reply) out)
-                (newline out)
-                (force-output out)))
-            (loop))))
-       )))
+        (let* ((name (symbol->string (car doc)))
+               (has-attrs? (and (pair? (cdr doc)) (pair? (cadr doc))
+                                (eq? (car (cadr doc)) '@)))
+               (attrs (if has-attrs? (cdr (cadr doc)) '()))
+               (id (let ((p (assq 'id attrs))) (and p (cadr p))))
+               (children (if has-attrs? (cddr doc) (cdr doc)))
+               (answer (assq 'result children)))
+          (if (and id answer)
+              ;; An answer settles a pending request; it is not dispatched as a method.
+              (host-settle! (serving-host serving) id (cadr answer))
+              (let* ((reply (direct-reply serving name children id))
+                     (element (list (car reply) (cdr reply))))
+                (display
+                 (sxml->text
+                  (list (string->symbol name)
+                        (list '@ (list 'id (or id "")) (list 'xmlns *namespace*))
+                        element))
+                 out)
+                (force-output out))))
+        (loop)))))
   #t)
-
 ;;; ---------------------------------------------------------------------------
 ;;; The component
 ;;; ---------------------------------------------------------------------------
