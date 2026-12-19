@@ -141,7 +141,10 @@
   ;; connections are two writers (session-ownership.md).
   (id serving-id)
   (seq serving-seq set-serving-seq!)       ; (session-id . next) pairs
-  (attached serving-attached0 set-serving-attached!))  ; the session ids this connection is on
+  (attached serving-attached0 set-serving-attached!)   ; the session ids this connection is on
+  (greeted serving-greeted0 set-serving-greeted!))     ; has a hello been answered?
+
+(define (serving-greeted? serving) (and (serving-greeted0 serving) #t))
 
 (define (serving-attached serving)
   "The session ids this connection is attached to (() until it attaches)."
@@ -322,6 +325,37 @@ A notification carries no id: the client does not reply to one."
   (lambda (event)
     (direct-write-update serving session-id event)))
 
+(define *protocol-version* "0.0.1")
+
+(define (list-item-values children name)
+  "The text of every <item> child of the element called NAME (a list is repeated <item>s)."
+  (let ((p (assq name children)))
+    (if p
+        (let ((items (cdr p)))
+          (if (and (list? items) (every (lambda (e) (and (pair? e) (eq? (car e) 'item))) items))
+              (map cadr items)
+              '()))
+        '())))
+
+(define (server-capabilities)
+  "What this harness says it can do, in its hello."
+  '("streaming" "tool-calls" "approval" "questions" "cancel"))
+
+(define (direct-hello-reply serving children)
+  "The server's own hello: the same shape the client sent, the harness's own kind and set.
+   An empty capability intersection is refused, so a client that shares nothing gets no
+   agreement."
+  (let* ((kind "harness")
+         (caps (server-capabilities))
+         (client-caps (list-item-values children 'capabilities))
+         (common (filter (lambda (c) (member c client-caps)) caps)))
+    (if (null? common)
+        (cons 'error (list (list 'code "failed-precondition")
+                           (list 'message "no capability in common")))
+        (list (list 'protocol *protocol-version*)
+              (list 'kind kind)
+              (cons 'capabilities (map (lambda (c) (list 'item c)) common))))))
+
 (define (direct-reply serving method params id)
   "The XML document answering one method call: the method's element with the request's id
 as its attribute and a `<result>` or `<error>` child."
@@ -360,18 +394,55 @@ document carrying an id and a result child is a client's answer to a server requ
                (id (let ((p (assq 'id attrs))) (and p (cadr p))))
                (children (if has-attrs? (cddr doc) (cdr doc)))
                (answer (assq 'result children)))
-          (if (and id answer)
-              ;; An answer settles a pending request; it is not dispatched as a method.
-              (host-settle! (serving-host serving) id (cadr answer))
-              (let* ((reply (direct-reply serving name children id))
-                     (element (list (car reply) (cdr reply))))
-                (display
-                 (sxml->text
-                  (list (string->symbol name)
-                        (list '@ (list 'id (or id "")) (list 'xmlns *namespace*))
-                        element))
-                 out)
-                (force-output out))))
+          (cond
+           ;; An answer settles a pending request; it is not dispatched as a method.
+           ((and id answer)
+            (host-settle! (serving-host serving) id (cadr answer)))
+           ;; hello: the first message on a connection; answered with the server's own, and
+           ;; accepted again at any time to renegotiate.
+           ((string=? name "hello")
+            (let ((reply (direct-hello-reply serving children)))
+              (if (and (pair? reply) (eq? (car reply) 'error))
+                  ;; an empty capability intersection: refused, and the connection is not
+                  ;; greeted.
+                  (begin
+                    (display
+                     (sxml->text
+                      (list 'hello
+                            (list '@ (list 'id (or id "")) (list 'xmlns *namespace*))
+                            reply))
+                     out)
+                    (force-output out))
+                  (begin
+                    (set-serving-greeted! serving #t)
+                    (display
+                     (sxml->text
+                      (list 'hello
+                            (list '@ (list 'id (or id "")) (list 'xmlns *namespace*))
+                            (list 'result reply)))
+                     out)
+                    (force-output out)))))
+           ;; before hello, nothing else is accepted.
+           ((not (serving-greeted? serving))
+            (display
+             (sxml->text
+              (list (string->symbol name)
+                    (list '@ (list 'id (or id "")) (list 'xmlns *namespace*))
+                    (list 'error
+                          (list (list 'code "failed-precondition")
+                                (list 'message "hello first")))))
+             out)
+            (force-output out))
+           (else
+            (let* ((reply (direct-reply serving name children id))
+                   (element (list (car reply) (cdr reply))))
+              (display
+               (sxml->text
+                (list (string->symbol name)
+                      (list '@ (list 'id (or id "")) (list 'xmlns *namespace*))
+                      element))
+               out)
+              (force-output out)))))
         (loop)))))
   #t)
 ;;; ---------------------------------------------------------------------------
