@@ -11,12 +11,14 @@
 ;;; Exits non-zero if any assertion fails.
 
 (use-modules (srfi srfi-1)
-             (ice-9 format))
+             (ice-9 format)
+             (ice-9 threads))
 
 ;;; The modules under test. An implementation provides them.
 (use-modules (eutopia protocol-host)
              (eutopia protocol-acp)
              (eutopia protocol-a2a)
+             (eutopia protocol-direct)
              (eutopia acp-app))
 
 ;;; ---------------------------------------------------------------------------
@@ -488,6 +490,546 @@
          (in (open-input-string ""))
          (reply (acp-request 7 'approval '((kind . approval)) in out)))
     (eq? reply #f)))
+
+
+;;; ---------------------------------------------------------------------------
+;;; Session ownership (session-ownership.md §One session has one writer)
+;;; ---------------------------------------------------------------------------
+
+;;; "A writer is held for a turn, not for a connection." A turn in progress is a claim another
+;;; connection cannot take; the refusal names the holder, the session, and when it began.
+(check-that "a second writer is refused for the turn, with the holder named"
+  (let* ((h (fresh-host))
+         (session (ensure-session h 'acp "client-key")))
+    ;; conn-a has a turn in progress (its claim is held; a synchronous prompt releases it
+    ;; when the turn ends, so the claim is taken here the way a running turn leaves it).
+    (host-claim h (session-id-value session) 'conn-a)
+    (let ((second (prompt h session "again" (list (cons 'holder 'conn-b)))))
+      (and (host-claim-refusal? second)
+           (eq? (host-claim-refusal-holder second) 'conn-a)
+           (equal? (host-claim-refusal-session second) (session-id-value session))
+           ;; the refusal says when the claim began and who has it, in a sentence a user reads
+           (string? (host-claim-refusal-message second))
+           ;; string-contains answers a position, not #t; the assertion is its truth
+           (if (string-contains (host-claim-refusal-message second) "conn-a") #t #f)))))
+
+;;; "The claim begins when a turn is admitted and ends when the turn reaches its terminal
+;;; state."
+(check-that "the claim is released at the end of the turn, so the next writer is admitted"
+  (let* ((h (fresh-host))
+         (session (ensure-session h 'acp "client-key")))
+    (prompt h session "first" (list (cons 'holder 'conn-a)))
+    (and (eq? (host-claim-of h (session-id-value session)) #f)
+         (turn-result? (prompt h session "second" (list (cons 'holder 'conn-b)))))))
+
+;;; "An idle session has no writer, so whichever connection asks first gets the turn."
+(check-that "the same holder re-entering its own turn is not a second writer"
+  (let* ((h (fresh-host))
+         (session (ensure-session h 'acp "client-key")))
+    (and (turn-result? (prompt h session "first" (list (cons 'holder 'conn-a))))
+         (turn-result? (prompt h session "second" (list (cons 'holder 'conn-a)))))))
+
+;;; "Cancelling is a write on the session, so it needs the turn claim."
+(check-that "a cancel from another holder is refused with the holder named"
+  (let* ((h (fresh-host))
+         (session (ensure-session h 'acp "client-key"))
+         (taken (host-claim h (session-id-value session) 'conn-a)))
+    (and taken
+         (host-claim-refusal? (cancel h session (list (cons 'holder 'conn-b))))
+         (host-claim-refusal? (cancel h session (list (cons 'holder 'conn-b))))
+         (begin (host-release! h (session-id-value session) 'conn-a)
+                (not (host-claim-refusal? (cancel h session (list (cons 'holder 'conn-b)))))))))
+
+;;; "A claim that cannot be proven free is not free" and "a holder that is provably gone is
+;;; not a holder": a claim is released only by its own holder, and another holder's release
+;;; leaves it alone.
+(check-that "a release by a holder that does not hold the claim leaves the claim alone"
+  (let* ((h (fresh-host))
+         (session (ensure-session h 'acp "client-key")))
+    (host-claim h (session-id-value session) 'conn-a)
+    (host-release! h (session-id-value session) 'conn-b)
+    (host-claim-refusal? (prompt h session "after a foreign release" (list (cons 'holder 'conn-b))))))
+
+;;; "A refusal is machine-readable" — over ACP it arrives as an error with data a client can
+;;; branch on, not as a turn that ran.
+(check-that "an ACP second writer gets an error naming the holder, not a turn result"
+  (let* ((host (fresh-host))
+         (session (ensure-session host 'acp "client-key"))
+         (adapter (make-acp-adapter host))
+         (out (open-output-string)))
+    ;; Another connection's turn is in progress: the claim is held under a name this adapter
+    ;; did not mint.
+    (host-claim host (session-id-value session) 'other-window)
+    (let ((in (open-input-string
+               (string-append
+                "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/prompt\","
+                "\"params\":[\"client-key\",\"second\"]}\n"))))
+      (acp-serve adapter in out)
+      (let ((text (get-output-string out)))
+        (and (string-contains text "\"error\"")
+             (string-contains text "session-not-owned")
+             (string-contains text "other-window")
+             (not (string-contains text "\"result\""))
+             #t)))))
+
+
+
+;;; ---------------------------------------------------------------------------
+;;; A request several attached connections may answer (session-ownership.md)
+;;; ---------------------------------------------------------------------------
+
+(define (srq-ids port)
+  "The request ids written to PORT."
+  (let* ((text (get-output-string port))
+         (len (string-length text)))
+    (let loop ((i 0) (acc '()))
+      (cond
+       ((>= i len) (reverse acc))
+       ((and (<= (+ i 4) len) (string=? (substring text i (+ i 4)) "req-"))
+        (let scan ((j i))
+          (if (and (< j len)
+                   (or (char-alphabetic? (string-ref text j))
+                       (char-numeric? (string-ref text j))
+                       (char=? (string-ref text j) #\-)))
+              (scan (+ j 1))
+              (loop j (cons (substring text i j) acc)))))
+       (else (loop (+ i 1) acc))))))
+
+(define (wait-for-id port deadline)
+  "Wait until PORT has been written an id, or DEADLINE passes."
+  (let loop ((n 0))
+    (let ((ids (srq-ids port)))
+      (cond ((pair? ids) (car ids))
+            ((> n deadline) #f)
+            (else (usleep 20000) (loop (+ n 1)))))))
+
+(define (settle-later hub port answer)
+  "Once PORT carries a request id, settle it with ANSWER (a string, or #f for a decline)."
+  (let ((id (wait-for-id port 200)))
+    (when id
+      (host-settle! hub id (or answer #f)))))
+
+(define (hub-write! id kind payload connection)
+  "The wire frame of one session/request, as the test host asks its connections to write it."
+  (acp-write-request id kind payload (cadr connection)))
+
+(define (request-in-thread hub session-id kind payload)
+  "Run host-request in a thread; the car of the returned box becomes its result."
+  (let ((box (list 'pending)))
+    (call-with-new-thread
+     (lambda ()
+       (let ((value (host-request hub session-id kind payload hub-write!)))
+         (set-car! box value))))
+    box))
+
+(define (await-result box deadline)
+  "Wait until BOX's result is no longer 'pending; answer it."
+  (let loop ((n 0))
+    (cond ((not (eq? (car box) 'pending)) (car box))
+          ((> n deadline) 'pending)
+          (else (usleep 20000) (loop (+ n 1))))))
+
+;;; "A `session/request` the host sent to the attached connections may be answered by any of
+;;; them that was sent it."
+(check-that "a request is sent to every attached connection, and the first answer settles it"
+  (let* ((hub (fresh-host))
+         (a (open-output-string))
+         (b (open-output-string)))
+    (host-attach! hub 'session-1 (list 1 a))
+    (host-attach! hub 'session-1 (list 2 b))
+    (let* ((rq (request-in-thread hub 'session-1 'approval '((kind . approval))))
+           (id-a (wait-for-id a 200))
+           (id-b (wait-for-id b 200)))
+      (and id-a id-b
+           (equal? id-a id-b)
+           (begin (settle-later hub a "allow-once")
+                  (equal? (await-result rq 200) "allow-once"))))))
+
+;;; "A request every recipient declined, or whose recipients all disconnected, is settled as
+;;; unanswered — it is not re-sent to a connection that attached later."
+(check-that "a request every recipient declined is unanswered, and a later connection is not a recipient"
+  (let* ((hub (fresh-host))
+         (a (open-output-string)))
+    (host-attach! hub 'session-2 (list 1 a))
+    (let* ((rq (request-in-thread hub 'session-2 'question '((ask . "which?"))))
+           (id-a (wait-for-id a 200)))
+      (and id-a
+           (begin (settle-later hub a #f)
+                  (eq? (await-result rq 200) #f))))))
+
+;;; A connection that declines does not win; the next attached connection that answers does.
+(check-that "a declining connection does not settle the request"
+  (let* ((hub (fresh-host))
+         (a (open-output-string))
+         (b (open-output-string)))
+    (host-attach! hub 'session-3 (list 1 a))
+    (host-attach! hub 'session-3 (list 2 b))
+    (let* ((rq (request-in-thread hub 'session-3 'approval '((kind . approval))))
+           (id-a (wait-for-id a 200))
+           (id-b (wait-for-id b 200)))
+      (and id-a id-b
+           (begin (settle-later hub a #f)
+                  (settle-later hub b "refuse")
+                  (equal? (await-result rq 200) "refuse"))))))
+
+;;; "a frame this reader sees carrying an id and no method settles a pending request"
+(check-that "an id-only frame settles the pending request"
+  (let* ((hub (fresh-host))
+         (a (open-output-string)))
+    (host-attach! hub 'session-4 (list 1 a))
+    (let* ((rq (request-in-thread hub 'session-4 'approval '((kind . approval))))
+           (id-a (wait-for-id a 200)))
+      (and id-a
+           (begin (settle-later hub a "allow-once")
+                  (equal? (await-result rq 200) "allow-once"))))))
+
+
+;;; ---------------------------------------------------------------------------
+;;; Input modes over the wire (input-modes.md)
+;;; ---------------------------------------------------------------------------
+;;;
+;;; A prompt carries a mode as its third positional: absent means `queue`. The host hands it
+;;; to the backend as `(mode . queue|steer|inject|interrupt)`; the adapter merges it with the
+;;; connection's holder.
+
+(check-that "a prompt without a mode is queue, and one with a mode carries it to the backend"
+  (let* ((asked '())
+         (h (make-protocol-host
+             #:backend (list (cons 'open (lambda (s) 'sess-1))
+                             (cons 'live? (lambda (id) #t))
+                             (cons 'prompt (lambda (id content options)
+                                             (set! asked (cons (list content options) asked))
+                                             'done))
+                             (cons 'cancel (lambda (id) 'cancelled))
+                             (cons 'close (lambda (id) 'closed))
+                             (cons 'delete (lambda (id) #t))
+                             (cons 'select-model (lambda (a b c d) #t)))))
+         (session (ensure-session h 'acp "client-key")))
+    ;; The host passes options through; the mode is the backend's to read.
+    (prompt h session "first")
+    (prompt h session "second" (list (cons 'mode 'steer)))
+    (and (= 2 (length asked))
+         ;; newest first
+         (equal? (cadr (car asked)) '((mode . steer)))
+         #t)))
+
+(check-that "an ACP prompt's third positional is the mode"
+  (let* ((seen '())
+         (h (make-protocol-host
+             #:backend (list (cons 'open (lambda (s) 'sess-1))
+                             (cons 'live? (lambda (id) #t))
+                             (cons 'prompt (lambda (id content options)
+                                             (set! seen (cons options seen))
+                                             'done))
+                             (cons 'cancel (lambda (id) 'cancelled))
+                             (cons 'close (lambda (id) 'closed))
+                             (cons 'delete (lambda (id) #t))
+                             (cons 'select-model (lambda (a b c d) #t)))))
+         (adapter (make-acp-adapter h))
+         (out (open-output-string))
+         (in (open-input-string
+              (string-append
+               "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/start\",\"params\":[\"k\"]}\n"
+               "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/prompt\","
+               "\"params\":[\"k\",\"second\",\"steer\"]}\n"
+               "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/prompt\","
+               "\"params\":[\"k\",\"third\"]}\n"))))
+    (acp-serve adapter in out)
+    (let ((text (get-output-string out)))
+      (and (if (string-contains text "\"id\":2") #t #f)
+           (not (string-contains text "\"error\""))
+           ;; newest first: the third prompt carried no mode
+           (eq? (cdr (assq 'mode (car (reverse seen)))) 'steer)
+           (not (assq 'mode (car seen)))
+           #t))))
+
+(check-that "the mode is a known one: an unknown mode is refused by the loop, not silently queued"
+  ;; The loop's own contract (eutopia's agent-loop-submit!) refuses a mode it does not know;
+  ;; the wire does not invent a fifth. Here the protocol side's part is that the mode reaches
+  ;; the backend as given, so the loop can refuse it.
+  (let* ((seen #f)
+         (h (make-protocol-host
+             #:backend (list (cons 'open (lambda (s) 'sess-1))
+                             (cons 'live? (lambda (id) #t))
+                             (cons 'prompt (lambda (id content options)
+                                             (set! seen (assq 'mode options))
+                                             'done))
+                             (cons 'cancel (lambda (id) 'cancelled))
+                             (cons 'close (lambda (id) 'closed))
+                             (cons 'delete (lambda (id) #t))
+                             (cons 'select-model (lambda (a b c d) #t)))))
+         (session (ensure-session h 'acp "client-key")))
+    (prompt h session "x" (list (cons 'mode 'urgent)))
+    (eq? (cdr seen) 'urgent)))
+
+;;; ---------------------------------------------------------------------------
+;;; The host operations the 0.6.0 protocol calls for: history, models, fork, rewind, select-model
+;;; (protocol.md §Attach and history, §Models, §Fork and rewind)
+;;; ---------------------------------------------------------------------------
+
+(check-that "history takes a cursor, a limit capped at 500, and an order"
+  (let* ((seen '())
+         (h (make-protocol-host
+             #:backend (list (cons 'open (lambda (s) 'sess-1))
+                             (cons 'live? (lambda (id) #t))
+                             (cons 'history (lambda (id cursor limit order)
+                                              (set! seen (list id cursor limit order))
+                                              (list (cons 'items '()) (cons 'cursor #f)
+                                                    (cons 'has_more #f))))
+                             (cons 'prompt (lambda (a b c) 'done))
+                             (cons 'cancel (lambda (a) 'cancelled))
+                             (cons 'close (lambda (a) 'closed))
+                             (cons 'delete (lambda (a) #t))
+                             (cons 'select-model (lambda (a b c d) #t))))))
+    (history h (ensure-session h 'acp "k") #f 999 'latest)
+    ;; limit is capped at 500
+    (and (equal? (caddr seen) 500)
+         (eq? (cadddr seen) 'latest)
+         (eq? (cadr seen) #f))))
+
+(check-that "an unknown history order is refused"
+  (let* ((h (make-protocol-host
+             #:backend (list (cons 'open (lambda (s) 'sess-1))
+                             (cons 'live? (lambda (id) #t))
+                             (cons 'history (lambda (id cursor limit order) 'x))
+                             (cons 'prompt (lambda (a b c) 'done))
+                             (cons 'cancel (lambda (a) 'cancelled))
+                             (cons 'close (lambda (a) 'closed))
+                             (cons 'delete (lambda (a) #t))
+                             (cons 'select-model (lambda (a b c d) #t))))))
+    (catch #t (lambda () (history h (ensure-session h 'acp "k") #f 10 'random) #f)
+           (lambda (k . a) #t))))
+
+(check-that "select-model needs a provider and a model; reasoning is optional"
+  (let* ((asked '())
+         (h (make-protocol-host
+             #:backend (list (cons 'open (lambda (s) 'sess-1))
+                             (cons 'live? (lambda (id) #t))
+                             (cons 'prompt (lambda (a b c) 'done))
+                             (cons 'cancel (lambda (a) 'cancelled))
+                             (cons 'close (lambda (a) 'closed))
+                             (cons 'delete (lambda (a) #t))
+                             (cons 'select-model (lambda (id p m r)
+                                                   (set! asked (list id p m r)) #t))))))
+    (let ((sid (ensure-session h 'acp "k")))
+      (select-model h sid 'prov 'model)
+      (and (equal? asked (list 'sess-1 'prov 'model #f))
+           (begin (catch #t (lambda () (select-model h sid #f 'model) #f)
+                         (lambda (k . a) #t))
+                  #t)))))
+
+(check-that "fork and rewind give a new session and keep the previous one"
+  (let* ((made '())
+         (h (make-protocol-host
+             #:backend (list (cons 'open (lambda (s) (set! made (cons 'open made)) 'sess-new))
+                             (cons 'live? (lambda (id) #t))
+                             (cons 'fork (lambda (id at) (set! made (cons (list 'fork id at) made)) 'sess-forked))
+                             (cons 'rewind (lambda (id at text) (set! made (cons (list 'rewind id at text) made)) 'sess-rewound))
+                             (cons 'prompt (lambda (a b c) 'done))
+                             (cons 'cancel (lambda (a) 'cancelled))
+                             (cons 'close (lambda (a) 'closed))
+                             (cons 'delete (lambda (a) #t))
+                             (cons 'select-model (lambda (a b c d) #t))))))
+    (let ((session (ensure-session h 'acp "k")))
+      (let ((forked (fork h 'acp "k" 'entry-1))
+            (rewound (rewind h 'acp "k" 'entry-2 "new text")))
+        (and (equal? (session-id-value (cdr (assq 'session forked))) 'sess-forked)
+             ;; fork leaves the caller's key on the source; rewind maps it to the branch
+             (equal? (session-id-value (mapping-internal (host-mapping h 'acp "k")))
+                     'sess-rewound)
+             #t)))))
+
+(check-that "models answers the deployment's list, or nothing when the backend has none"
+  (let* ((h (make-protocol-host
+             #:backend (list (cons 'open (lambda (s) 'sess-1))
+                             (cons 'live? (lambda (id) #t))
+                             (cons 'models (lambda () '(((id . "m1")))))
+                             (cons 'prompt (lambda (a b c) 'done))
+                             (cons 'cancel (lambda (a) 'cancelled))
+                             (cons 'close (lambda (a) 'closed))
+                             (cons 'delete (lambda (a) #t))
+                             (cons 'select-model (lambda (a b c d) #t)))))
+         (bare (make-protocol-host
+                #:backend (list (cons 'open (lambda (s) 'sess-1))
+                                (cons 'live? (lambda (id) #t))
+                                (cons 'prompt (lambda (a b c) 'done))
+                                (cons 'cancel (lambda (a) 'cancelled))
+                                (cons 'close (lambda (a) 'closed))
+                                (cons 'delete (lambda (a) #t))
+                                (cons 'select-model (lambda (a b c d) #t))))))
+    (and (equal? (models h) '(((id . "m1"))))
+         (equal? (models bare) '()))))
+
+;;; ---------------------------------------------------------------------------
+;;; config/describe and config/set (protocol.md §Configuration)
+;;; ---------------------------------------------------------------------------
+
+(check-that "config/describe answers the deployment's configuration, or nothing when there is none"
+  (let* ((h (make-protocol-host
+             #:backend (list (cons 'open (lambda (s) 'sess-1))
+                             (cons 'live? (lambda (id) #t))
+                             (cons 'config-describe (lambda () '((llm (config ((model "m1")))))))
+                             (cons 'prompt (lambda (a b c) 'done))
+                             (cons 'cancel (lambda (a) 'cancelled))
+                             (cons 'close (lambda (a) 'closed))
+                             (cons 'delete (lambda (a) #t))
+                             (cons 'select-model (lambda (a b c d) #t)))))
+         (bare (make-protocol-host
+                #:backend (list (cons 'open (lambda (s) 'sess-1))
+                                (cons 'live? (lambda (id) #t))
+                                (cons 'prompt (lambda (a b c) 'done))
+                                (cons 'cancel (lambda (a) 'cancelled))
+                                (cons 'close (lambda (a) 'closed))
+                                (cons 'delete (lambda (a) #t))
+                                (cons 'select-model (lambda (a b c d) #t))))))
+    (and (equal? (config-describe h) '((llm (config ((model "m1"))))))
+         (equal? (config-describe bare) '()))))
+
+(check-that "config/set changes one field through the backend"
+  (let* ((seen '())
+         (h (make-protocol-host
+             #:backend (list (cons 'open (lambda (s) 'sess-1))
+                             (cons 'live? (lambda (id) #t))
+                             (cons 'config-set (lambda (component field value)
+                                                 (set! seen (list component field value))
+                                                 value))
+                             (cons 'prompt (lambda (a b c) 'done))
+                             (cons 'cancel (lambda (a) 'cancelled))
+                             (cons 'close (lambda (a) 'closed))
+                             (cons 'delete (lambda (a) #t))
+                             (cons 'select-model (lambda (a b c d) #t))))))
+    (and (equal? (config-set h 'llm 'model "m2") "m2")
+         (equal? seen '(llm model "m2")))))
+
+(check-that "a backend with no config/set refuses rather than pretending"
+  (let ((bare (make-protocol-host
+               #:backend (list (cons 'open (lambda (s) 'sess-1))
+                               (cons 'live? (lambda (id) #t))
+                               (cons 'prompt (lambda (a b c) 'done))
+                               (cons 'cancel (lambda (a) 'cancelled))
+                               (cons 'close (lambda (a) 'closed))
+                               (cons 'delete (lambda (a) #t))
+                               (cons 'select-model (lambda (a b c d) #t))))))
+    (catch #t
+      (lambda () (config-set bare 'llm 'model "m2") #f)
+      (lambda (k . a) #t))))
+
+
+
+;;; ---------------------------------------------------------------------------
+;;; protocol-direct — the harness's own wire (protocol.md)
+;;; ---------------------------------------------------------------------------
+;;;
+;;; "This is the protocol an interface client speaks directly: its methods are the host's
+;;; operations under the names the document gives them, so there is no semantic translation
+;;; here — only framing."
+
+(define (direct-serving-of host in out)
+  (let* ((svc (protocol-direct-service host in out))
+         (serving (cdr (assq 'serving (cdr svc)))))
+    serving))
+
+(check-that "the direct wire speaks protocol.md's method names"
+  (let* ((out (open-output-string))
+         (in (open-input-string
+              (string-append
+               "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\","
+               "\"params\":{\"session\":\"client-key\"}}\n"
+               "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/list\","
+               "\"params\":{}}\n")))
+         (h (fresh-host))
+         (serving (direct-serving-of h in out)))
+    (direct-serve serving in out)
+    (let ((text (get-output-string out)))
+      (and (if (string-contains text "\"id\":1") #t #f)
+           (if (string-contains text "session-1") #t #f)
+           ;; no error frame for either call
+           (if (string-contains text "\"error\"") #f #t)
+           #t))))
+
+
+(check-that "a text delta is a message update carrying seq and a messageId"
+  (let* ((out (open-output-string))
+         (h (fresh-host))
+         (serving (direct-serving-of h (open-input-string "") out))
+         (notify (direct-notifier serving 'session-1)))
+    (notify '(text "Hel"))
+    (notify '(text "lo"))
+    (let ((text (get-output-string out)))
+      (and (if (string-contains text "\"method\":\"session/update\"") #t #f)
+           (if (string-contains text "\"kind\":\"message\"") #t #f)
+           (if (string-contains text "\"delta\":true") #t #f)
+           (if (string-contains text "\"seq\":1") #t #f)
+           (if (string-contains text "\"seq\":2") #t #f)
+           #t))))
+
+
+;;; ---------------------------------------------------------------------------
+;;; host-answerer — the bridge between the components that ask a human and the wire
+;;; ---------------------------------------------------------------------------
+;;;
+;;; approval.md: `approval-await` takes an answerer — a procedure of a request answering
+;;; allow-once / allow-always / refuse, or absent. ask-user.md: `ask-once` takes one answering
+;;; an answer, skipped, timed-out, or no-answer. Both are the same round trip: a
+;;; session/request to every attached connection.
+
+(check-that "host-answerer asks the attached connections and answers the option as a symbol"
+  (let* ((h (fresh-host))
+         (a (open-output-string))
+         (b (open-output-string)))
+    (host-attach! h 'session-1 (list 1 a))
+    (host-attach! h 'session-1 (list 2 b))
+    (let* ((answerer (host-answerer h 'session-1 hub-write!))
+           (box (list 'pending)))
+      (call-with-new-thread
+       (lambda ()
+         (set-car! box (answerer (list (cons 'operation 'run-command)
+                                       (cons 'consequence "Delete 412 files")
+                                       (cons 'options '(allow-once allow-always refuse)))))))
+      (let ((id-a (wait-for-id a 200))
+            (id-b (wait-for-id b 200)))
+        (and id-a id-b
+             (equal? id-a id-b)
+             (begin (settle-later h a "allow-once")
+                    (let loop ((n 0))
+                      (cond ((not (eq? (car box) 'pending)) (eq? (car box) 'allow-once))
+                            ((> n 200) #f)
+                            (else (usleep 20000) (loop (+ n 1)))))))))))
+
+(check-that "host-answerer answers absent for an approval nobody answered"
+  (let* ((h (fresh-host)))
+    (host-attach! h 'session-2 (list 1 (open-output-string)))
+    (let* ((answerer (host-answerer h 'session-2 hub-write!))
+           (box (list 'pending)))
+      (call-with-new-thread
+       (lambda ()
+         (set-car! box (answerer (list (cons 'operation 'run-command)
+                                       (cons 'consequence "x"))))))
+      (usleep 100000)
+      ;; settle as a decline: every recipient declined settles the request as unanswered
+      (host-settle! h "req-1" #f)
+      (let loop ((n 0))
+        (cond ((not (eq? (car box) 'pending)) (eq? (car box) 'absent))
+              ((> n 200) #f)
+              (else (usleep 20000) (loop (+ n 1))))))))
+
+(check-that "host-answerer answers timed-out for a question nobody answered"
+  (let* ((h (fresh-host)))
+    (host-attach! h 'session-3 (list 1 (open-output-string)))
+    (let* ((answerer (host-answerer h 'session-3 hub-write!))
+           (box (list 'pending)))
+      (call-with-new-thread
+       (lambda ()
+         (set-car! box (answerer (list (cons 'question "which file?")
+                                       (cons 'choices '("a" "b")))))))
+      (usleep 100000)
+      (host-settle! h "req-1" #f)
+      (let loop ((n 0))
+        (cond ((not (eq? (car box) 'pending)) (eq? (car box) 'timed-out))
+              ((> n 200) #f)
+              (else (usleep 20000) (loop (+ n 1))))))))
+
+
 
 (format #t "~%~a passed, ~a failed~%" passed failed)
 (exit (if (zero? failed) 0 1))

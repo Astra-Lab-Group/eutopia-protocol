@@ -50,6 +50,12 @@
 | `acp-request` | 发出一次请求，并阻塞等它的答案 |
 | `acp-request-open` | 写出请求，返回客户端要回答的 id |
 | `acp-request-read` | 从连接读出一个针对该 id 的答案 |
+| `make-acp-hub`、`hub-attach!`、`hub-detach!`、`hub-request` | 一个进程附着的连接，以及一次可由多个连接回答的请求 |
+
+**一次请求可以由任何一个收到它的附着连接来回答。** hub 记录附着到一个会话的连接；
+`hub-request` 一次把一个 `session/request` 写给它们中的每一个，并等第一个答案
+（session-ownership.md）。显示不了该请求的连接是拒绝；所有收件人都拒绝或断开，就以未答复
+结算，而后来附着的连接不是收件人。
 
 **问问题不是审批。** `approval` 指名一个操作及其后果，答案是 `eutopia-approval` 提供的
 选项；`question` 是工具无法决定时向人提问。两者走同一次请求，由种类区分。
@@ -63,6 +69,11 @@
 
 **回包里没有 token 流。** 方法以结果或 JSON-RPC 错误作答；token 走该回合自己的流，
 这个传输不承载它。
+
+**一个连接是写者，不是会话的拥有者。** 每个连接的适配器持有自己的名字，所以当另一个连接的
+回合正在运行，来自第二个连接的一个 prompt 或 cancel 是被拒绝的——落为一条 JSON-RPC 错误，
+`data` 中带着 `session-not-owned` 与持有者的名字——而不是被准入（session-ownership.md）。
+客户端对这个码分支，不解析这句话。
 
 ## 适配器提供什么
 

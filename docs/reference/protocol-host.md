@@ -33,8 +33,8 @@ for the same code path.
 | `close-session` | Internal session id | Terminal state | History is kept |
 | `cancel` | Session id | Terminal state | A separate path from `prompt` |
 | `delete-session` | Key | Mapping dropped, artefacts removed | Idempotent on an unknown key |
-| `rewind` | Key, inclusive event sequence | The new and the previous session ids | The caller's key now maps to the branch |
-| `select-model` | Session id, provider, model, reasoning effort | Confirmation | All three values are required |
+| `rewind` | Key, the entry id of the user input being acted on, and the new text | The new and the previous session ids | The caller's key now maps to the branch; the old session is kept as archived |
+| `select-model` | Session id, provider, model, optional reasoning effort | Confirmation | Reasoning is optional; the deployment default is used when it is omitted |
 
 **The host owns one durable mapping.**
 
@@ -79,7 +79,7 @@ harness — which is what keeps one host usable by any protocol.
 | `cancel` | A session id | Terminal state |
 | `close` | A session id | Terminal state |
 | `delete` | A session id | Unspecified |
-| `select-model` | A session id, provider, model, reasoning effort | Unspecified |
+| `select-model` | A session id, provider, model, optional reasoning effort | Unspecified |
 
 **A turn result is a value, not a stream.** It carries the turn's terminal state and arrives
 whole; a token stream is a different value, carried by the data plane, and the host never

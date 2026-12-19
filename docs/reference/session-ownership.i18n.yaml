@@ -1,0 +1,26 @@
+# Bilingual-pair consistency record for session-ownership.md.
+# Keyed by heading POSITION (1-based ordinals), because a translated
+# heading does not share a slug. The trailing comment names the English
+# section, for a reader. Re-record with:
+#   python3 scripts/verify-pairing.py --write
+/1:  # Session ownership
+  en: df913f162213531e
+  zh: 037bad4b53371c35
+/2/2:  # Session ownership › Scope
+  en: c4cacdb5869407c6
+  zh: 8884ce753920ff30
+/3/3:  # Session ownership › One session has one writer
+  en: f61b018c026f1437
+  zh: eed861aaebf8e274
+/4/4:  # Session ownership › The claim, and what a refusal says
+  en: d08834c7fa0bb37b
+  zh: b026c23cc7abb8f1
+/5/5:  # Session ownership › What the host owns
+  en: 245abe08941ee87c
+  zh: 830d55ab8f01ffc0
+/6/6:  # Session ownership › What this does not cover
+  en: 37922bed765ea6f6
+  zh: 4abe5c48bbcbcd27
+/7/7:  # Session ownership › The contract in one sentence
+  en: 33eb4bab8d15a2e7
+  zh: 3bd4a62a2b4ed0bd

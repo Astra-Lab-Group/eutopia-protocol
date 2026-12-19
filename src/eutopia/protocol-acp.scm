@@ -6,22 +6,24 @@
 
 (define-module (eutopia protocol-acp)
   #:use-module (srfi srfi-1)
+  #:use-module (srfi srfi-9)
   #:use-module (ice-9 format)
   #:use-module (ice-9 rdelim)
+  #:use-module (ice-9 threads)
   #:use-module (json)
   #:use-module (eutopia cordis)
   #:use-module (eutopia protocol-host)
   #:export (component-provides component-version
             make-acp-adapter acp-adapter-id
             acp-on-session-start acp-on-prompt acp-on-cancel acp-on-close
-            acp-dispatch acp-serve acp-notifier
+            acp-dispatch acp-serve acp-notifier acp-write-request
             acp-request
             acp-request-open
             protocol-acp-effect-body protocol-acp-service
             acp-serve-connection))
 
 (define (component-provides) '(eutopia-protocol-acp))
-(define (component-version) "0.3.0")
+(define (component-version) "0.6.0")
 
 (define (acp-adapter-id) 'acp)
 
@@ -30,25 +32,57 @@
    that already holds one passes it through, so resolving twice cannot create a second session."
   (if (session-id? key) key (ensure-session host 'acp key)))
 
-(define (make-acp-adapter host)
+(define connection-counter 0)
+(define (next-connection-id)
+  "A fresh holder name for one served connection."
+  (set! connection-counter (+ connection-counter 1))
+  connection-counter)
+
+(define (make-acp-adapter host . options)
   "The adapter as the host needs it: a procedure of an operation and its arguments, every one
 of which is a host operation. What an ACP byte means is this module's to say; what a session
-does is not."
-  (lambda (operation . args)
-    (case operation
-      ((id) 'acp)
-      ((session-start) (apply ensure-session host 'acp args))
-      ((prompt) (apply prompt host (as-session host (car args)) (cdr args)))
-      ((cancel) (cancel host (as-session host (car args))))
-      ((close) (close-session host (as-session host (car args))))
-      ((list) (list-sessions host 'acp))
-      (else (error "protocol-acp: not an ACP operation" operation)))))
+does is not.
+
+   HOLDER names the connection this adapter serves, when one is given: a prompt or a cancel
+   is a write on the session, and the host admits one writer per turn (session-ownership.md).
+   Two connections served by this process hold two different HOLDER values, so the second is
+   refused with the holder named rather than admitted."
+  (let* ((named (let ((p (and (pair? options) (assq 'holder (car options)))))
+                  (and p (cdr p))))
+         ;; One adapter serves one connection. Without a holder named by the deployment, the
+         ;; connection itself is the holder — a fresh one per adapter, so two adapters are
+         ;; two writers rather than one.
+         (holder (or named (string->symbol (format #f "acp-connection-~a" (next-connection-id))))))
+    (lambda (operation . args)
+      (case operation
+        ((id) 'acp)
+        ((session-start) (apply ensure-session host 'acp args))
+        ((prompt)
+         ;; ARGS is (session text) or (session text options): the options the caller sent
+         ;; (a `mode`, input-modes.md) are merged with this connection's holder, in one
+         ;; alist. The holder always wins a name clash: it is this connection's, not a
+         ;; client's to claim.
+         (let* ((session (as-session host (car args)))
+                (text (cadr args))
+                (given (if (and (pair? (cddr args)) (list? (caddr args)))
+                           (caddr args)
+                           '()))
+                (options (cons (cons 'holder holder)
+                               (remove (lambda (p) (eq? (car p) 'holder)) given))))
+           (prompt host session text options)))
+        ((cancel) (cancel host (as-session host (car args))
+                          (if holder (list (cons 'holder holder)) '())))
+        ((close) (close-session host (as-session host (car args))))
+        ((list) (list-sessions host 'acp))
+        (else (error "protocol-acp: not an ACP operation" operation))))))
 
 (define (acp-on-session-start adapter key)
   (adapter 'session-start key))
 
-(define (acp-on-prompt adapter session text)
-  (adapter 'prompt session text))
+(define (acp-on-prompt adapter session text . rest)
+  (if (and (pair? rest) (car rest))
+      (adapter 'prompt session text (list (cons 'mode (string->symbol (car rest)))))
+      (adapter 'prompt session text)))
 
 (define (acp-on-cancel adapter session)
   (adapter 'cancel session))
@@ -67,6 +101,14 @@ does is not."
 (define (wire value)
   (cond ((session-id? value) (symbol->string (session-id-value value)))
         ((turn-result? value) (symbol->string (turn-result-state value)))
+        ((host-claim-refusal? value)
+         ;; A refusal is machine-readable: the client branches on `session-not-owned` rather
+         ;; than parsing a sentence (session-ownership.md §The claim, and what a refusal says).
+         (list (cons "reason" "session-not-owned")
+               (cons "session" (symbol->string (host-claim-refusal-session value)))
+               (cons "holder" (symbol->string (host-claim-refusal-holder value)))
+               (cons "since" (host-claim-refusal-since value))
+               (cons "message" (host-claim-refusal-message value))))
         ;; An event written as a dotted pair — the terminating one is (event . done) — is one key
         ;; and its value, and a dotted pair is not a list: left alone, the JSON writer reads it
         ;; as an alist entry and takes its car, which is a symbol, and the exception escapes
@@ -88,10 +130,15 @@ does is not."
                        ((list? params) params)
                        (else '())))
          (key (if (pair? params) (car params) #f))
-         (text (if (and (pair? params) (pair? (cdr params))) (cadr params) "")))
+         (text (if (and (pair? params) (pair? (cdr params))) (cadr params) ""))
+         ;; The mode is the third positional when the client sends one (input-modes.md):
+         ;; absent means the ordinary `queue`.
+         (mode (if (and (pair? params) (pair? (cdr params)) (pair? (cddr params)))
+                   (caddr params)
+                   #f)))
     (cond
      ((string=? method "session/start") (wire (acp-on-session-start adapter key)))
-     ((string=? method "session/prompt") (wire (acp-on-prompt adapter key text)))
+     ((string=? method "session/prompt") (wire (acp-on-prompt adapter key text mode)))
      ((string=? method "session/cancel") (wire (acp-on-cancel adapter key)))
      ((string=? method "session/close") (wire (acp-on-close adapter key)))
      ((string=? method "session/list") (wire (adapter 'list)))
@@ -145,6 +192,27 @@ does is not."
   (acp-request-open out id kind request)
   (acp-request-read in id))
 
+;;; ---------------------------------------------------------------------------
+;;; Attached connections: the host owns the table, this adapter owns the encoding
+;;; ---------------------------------------------------------------------------
+;;;
+;;; session-ownership.md puts the attach table and the request round trip in the host, beside
+;;; the claims. The adapter no longer carries them: it writes the `session/request` frame to
+;;; the connection the host hands it, and settles a pending request when a reader sees an
+;;; answer frame. `acp-serve` takes the host so it can attach, detach and answer.
+
+(define (acp-write-request id kind payload writer)
+  "The wire frame of one `session/request`, written to WRITER."
+  (display (scm->json-string
+            `(("jsonrpc" . "2.0")
+              ("id" . ,id)
+              ("method" . "session/request")
+              ("params" . (("kind" . ,(symbol->string kind))
+                           ("request" . ,(scm->json-string (host-wire-payload payload)))))))
+           writer)
+  (newline writer)
+  (force-output writer))
+
 (define (acp-notifier out)
   "The writer a deployment's event sink calls, one notification per event, on OUT.
 
@@ -158,42 +226,89 @@ does is not."
     (newline out)
     (force-output out)))
 
-(define* (acp-serve adapter #:optional (in (current-input-port)) (out (current-output-port)))
+(define (acp-reply-frame adapter method params id)
+  "The JSON-RPC frame answering one method call: its result, or an error when the host
+   refused or raised."
+  (catch #t
+    (lambda ()
+      (let ((value (acp-dispatch adapter method (or params '()))))
+        (if (and (pair? value) (assoc-ref value "reason"))
+            ;; The refusal is a JSON-RPC error so a client cannot mistake it for a turn
+            ;; that ran.
+            (list (cons "jsonrpc" "2.0") (cons "id" id)
+                  (cons "error" (list (cons "code" -32001)
+                                      (cons "message" (assoc-ref value "message"))
+                                      (cons "data" value))))
+            (list (cons "jsonrpc" "2.0") (cons "id" id) (cons "result" value)))))
+    (lambda (key . args)
+      (list (cons "jsonrpc" "2.0") (cons "id" id)
+            (cons "error" (list (cons "code" -32603)
+                                (cons "message" (format #f "~a: ~a" key args))))))))
+
+(define* (acp-serve adapter #:optional (in (current-input-port)) (out (current-output-port))
+                         #:key host)
   "Serve one connection: read a message and answer it, until the input ends.
 
    What the surface produced does not arrive here. A deployment binds its sink to
    `acp-notifier` on this connection's output, so notifications are written while the method
-   that produced them still runs, by the one writer the connection has."
-  (let loop ()
+   that produced them still runs, by the one writer the connection has.
+
+   HOST, when given, is the protocol host this connection attaches to: the host owns the
+   attach table and the request round trip (session-ownership.md). A session start attaches
+   this connection to the session it names; a frame this reader sees carrying an id and no
+   method settles a pending request in the host and is not dispatched as a method."
+  (define cid (next-connection-id))
+  (define (answer? request)
+    (and host (list? request) (assoc-ref request "id")
+         (not (assoc-ref request "method"))
+         (let ((id (assoc-ref request "id")))
+           (host-settle! host (if (string? id) id (number->string id))
+                         (assoc-ref request "result"))
+           #t)))
+  (define (attach! method params)
+    ;; A session start attaches this connection to the session it names.
+    (when (and host method (string=? method "session/start"))
+      (let ((sid (catch #t
+                   (lambda () (acp-dispatch adapter method (or params '())))
+                   (lambda (k . a) #f))))
+        (and sid (session-id? sid)
+             (begin (host-attach! host (session-id-value sid) (list cid out))
+                    (session-id-value sid))))))
+  (let loop ((attached #f))
     (let ((line (read-line in)))
-      (unless (eof-object? line)
+      (cond
+       ((eof-object? line)
+        (when (and host attached) (host-detach! host attached cid)))
+       (else
         (unless (string-null? (string-trim-both line))
           (let* ((request (catch #t
                             (lambda () (json-string->scm line))
                             (lambda (key . args) #f)))
                  (id (and (list? request) (assoc-ref request "id")))
                  (method (and (list? request) (assoc-ref request "method")))
-                 (params (and (list? request) (assoc-ref request "params")))
-                 (reply
-                  (catch #t
-                    (lambda ()
-                      `(("jsonrpc" . "2.0") ("id" . ,id)
-                        ("result" . ,(acp-dispatch adapter method (or params '())))))
-                    (lambda (key . args)
-                      `(("jsonrpc" . "2.0") ("id" . ,id)
-                        ("error" . (("code" . -32603)
-                                    ("message" . ,(format #f "~a: ~a" key args)))))))))
-            (display (scm->json-string reply) out)
-            (newline out)
-            (force-output out)))
-        (loop)))))
+                 (params (and (list? request) (assoc-ref request "params"))))
+            (unless (answer? request)
+              (let ((reply (acp-reply-frame adapter method params id)))
+                (display (scm->json-string reply) out)
+                (newline out)
+                (force-output out))
+              (let ((sid (attach! method params)))
+                (loop (or sid attached))))))
+        (loop attached))))))
 
 (define (protocol-acp-service adapter in out)
-  "What a consumer of this component may call: the adapter over the host, and the connection
-   it serves."
+  "What a consumer of this component may call: the adapter over the host, the connection it
+   serves, and the notifier a deployment binds its event sink to.
+
+   The notifier is the writer this connection owns: a deployment binds its sink to it around
+   the run, so a notification is written by the one writer the connection has. Exposing it
+   here is what lets a deployment serve the surface without knowing the transport's shape."
   (list 'service
         (cons 'adapter adapter)
         (cons 'serve (lambda () (acp-serve adapter in out)))
+        (cons 'notifier (lambda () (acp-notifier out)))
+        (cons 'write-request (lambda (id kind payload conn)
+                               (acp-write-request id kind payload (cadr conn))))
         (cons 'in in)
         (cons 'out out)))
 

@@ -8,10 +8,12 @@
   #:use-module (srfi srfi-1)
   #:use-module (srfi srfi-9)
   #:use-module (ice-9 format)
+  #:use-module (ice-9 threads)
   #:use-module (eutopia cordis)
   #:export (make-protocol-host host-restart
             ensure-session prompt cancel close-session list-sessions
-            delete-session rewind select-model
+            delete-session rewind fork select-model history models
+            config-describe config-set
             host-mapping mapping-internal mapping-created mapping-activity
             host-adapters register-adapter! find-adapter
             make-adapter register-ui-client! ui-client? adapter? adapter-id
@@ -19,6 +21,14 @@
             session-id? session-id-value session-model-selection default-model-selection
             model-selection? model-selection-provider model-selection-model model-selection-reasoning
             set-prompt-hook! turn-result? token-stream? turn-result-state
+            host-claim host-release! host-claim-of host-claim-refusal?
+            make-connections connections?
+            connections-attach! connections-detach! connections-attached
+            connections-request connections-settle!
+            host-attach! host-detach! host-attached host-request host-settle!
+            host-answerer host-wire-payload current-turn-session
+            host-claim-refusal-session host-claim-refusal-holder host-claim-refusal-since
+            host-claim-refusal-message
             component-provides component-version protocol-host-effect-body
             protocol-host-service
             make-session-backend-from-source new-store store-load-once!))
@@ -175,14 +185,106 @@
 ;;; The host
 ;;; ---------------------------------------------------------------------------
 
+;;; ---------------------------------------------------------------------------
+;;; Attached connections and the request round trip (session-ownership.md)
+;;; ---------------------------------------------------------------------------
+;;;
+;;; "A `session/request` the host sent to the attached connections may be answered by any of
+;;; them that was sent it." Who is attached is a property of the session, not of any wire
+;;; format, so it lives here beside the claims: the host admits a turn, so the host knows
+;;; which connections are watching it. A wire component translates its protocol into these
+;;; calls and owns only the encoding.
+;;;
+;;; An attached connection is a record the wire owns; the host treats it as opaque and asks it
+;;; to WRITE a request (a procedure of `(id kind payload)`) and to settle an id->answer map.
+
+(define-record-type <connections>
+  (%make-connections table pending next-id)
+  connections?
+  (table connections-table)          ; session-id -> list of (id writer)
+  (pending connections-pending)      ; request-id -> pending record
+  (next-id connections-next-id set-connections-next-id!))
+
+(define-record-type <pending>
+  (%make-pending mutex condvar answer remaining)
+  pending?
+  (mutex pending-mutex)
+  (condvar pending-condvar)
+  (answer pending-answer set-pending-answer!)
+  (remaining pending-remaining set-pending-remaining!))
+
+(define (make-connections)
+  "A fresh attach table and request map."
+  (%make-connections (make-hash-table) (make-hash-table) 0))
+
+(define (connections-attach! c session-id connection)
+  "Register CONNECTION (a pair whose car is its id, its cdr the writer) on SESSION-ID."
+  (hash-set! (connections-table c) session-id
+             (cons connection (or (hash-ref (connections-table c) session-id) '()))))
+
+(define (connections-detach! c session-id connection-id)
+  "A connection that ended is no longer attached."
+  (let ((now (remove (lambda (x) (eq? (car x) connection-id))
+                     (or (hash-ref (connections-table c) session-id) '()))))
+    (if (null? now)
+        (hash-remove! (connections-table c) session-id)
+        (hash-set! (connections-table c) session-id now))))
+
+(define (connections-attached c session-id)
+  "The connections attached to SESSION-ID now."
+  (or (hash-ref (connections-table c) session-id) '()))
+
+(define (connections-settle! c id answer)
+  "An answer (or a decline, ANSWER = #f) for request ID from one recipient. The first non-#f
+answer wins; when every recipient declined, the request is settled as unanswered."
+  (let ((p (hash-ref (connections-pending c) id)))
+    (when p
+      (with-mutex (pending-mutex p)
+        (cond
+         ((pending-answer p) #t)
+         (answer (set-pending-answer! p answer))
+         (else (set-pending-remaining! p (- (pending-remaining p) 1))))
+        (when (or (pending-answer p) (<= (pending-remaining p) 0))
+          (signal-condition-variable (pending-condvar p)))
+        #t))))
+
+(define (connections-request c session-id kind payload write!)
+  "Send a request to every connection attached to SESSION-ID and wait for the first answer.
+
+   WRITE! is the wire's own: (write! id kind payload connection). The host owns who is
+   attached and the round trip; what a frame looks like is the wire's. Answers #f when every
+   recipient declined or disconnected — the request is not re-sent to a connection that
+   attaches later."
+  (let* ((recipients (connections-attached c session-id))
+         (id (string-append "req-" (number->string (+ 1 (connections-next-id c))))))
+    (set-connections-next-id! c (+ 1 (connections-next-id c)))
+    (if (null? recipients)
+        #f
+        (let ((p (%make-pending (make-mutex) (make-condition-variable) #f (length recipients))))
+          (hash-set! (connections-pending c) id p)
+          (for-each (lambda (conn) (write! id kind payload conn)) recipients)
+          (with-mutex (pending-mutex p)
+            (let loop ()
+              (unless (or (pending-answer p) (<= (pending-remaining p) 0))
+                (wait-condition-variable (pending-condvar p) (pending-mutex p))
+                (loop))))
+          (hash-remove! (connections-pending c) id)
+          (pending-answer p)))))
+
 (define-record-type <host>
-  (%make-host store backend adapters clients hook)
+  (%make-host store backend adapters clients hook claims attachments)
   host?
   (store host-store)
   (backend host-backend)
   (adapters host-adapters set-host-adapters!)
   (clients host-clients set-host-clients!)
-  (hook host-prompt-hook set-host-prompt-hook!))
+  (hook host-prompt-hook set-host-prompt-hook!)
+  ;; The session claims: (session-id . holder) pairs, runtime state only — not part of any
+  ;; record, gone when the connection that holds one ends (session-ownership.md).
+  (claims host-claims set-host-claims!)
+  ;; Who is attached to each session, and the requests waiting on an answer
+  ;; (session-ownership.md: the host owns the claims and the request round trip).
+  (attachments host-attachments))
 
 (define (set-prompt-hook! h hook)
   "Replace what `prompt` does, so a caller can observe which path a cancel takes. It is not a
@@ -196,7 +298,7 @@ place to implement a prompt."
 twice, which is what a restart is."
   (unless backend
     (error "protocol-host: a host needs a session backend"))
-  (%make-host store backend '() '() #f))
+  (%make-host store backend '() '() #f '() (make-connections)))
 
 ;;; "The host performs no protocol's work": it holds no wire-format state at all, and says so
 ;;; with an empty list rather than by leaving the question unanswered.
@@ -204,7 +306,82 @@ twice, which is what a restart is."
 
 (define (host-restart h)
   "The same mapping, a fresh host. Nothing upstream is touched."
-  (%make-host (host-store h) (host-backend h) '() '() (host-prompt-hook h)))
+  (%make-host (host-store h) (host-backend h) '() '() (host-prompt-hook h) '() (make-connections)))
+
+(define (host-attach! h session-id connection)
+  "Attach a connection to a session (session-ownership.md: attaching is not writing)."
+  (connections-attach! (host-attachments h) session-id connection)
+  session-id)
+
+(define (host-detach! h session-id connection-id)
+  "Detach a connection that ended."
+  (connections-detach! (host-attachments h) session-id connection-id)
+  session-id)
+
+(define (host-attached h session-id)
+  "Who is attached to SESSION-ID now."
+  (connections-attached (host-attachments h) session-id))
+
+(define (host-request h session-id kind payload write!)
+  "Ask every attached connection and wait for the first answer, or #f."
+  (connections-request (host-attachments h) session-id kind payload write!))
+
+(define (host-wire-payload value)
+  "A request payload as plain wire data: symbol keys and values become strings, an alist
+becomes an object, a list becomes an array. The host owns what a request is; the wire owns
+how it is written, and this is the one conversion between the two."
+  (cond ((symbol? value) (symbol->string value))
+        ((and (list? value) (pair? value)
+              (every (lambda (p) (and (pair? p)
+                                      (or (symbol? (car p)) (string? (car p)))))
+                     value))
+         (map (lambda (p)
+                (cons (if (symbol? (car p)) (symbol->string (car p)) (car p))
+                      (host-wire-payload (cdr p))))
+              value))
+        ;; guile-json writes a list as an object and a vector as an array: an array is a
+        ;; vector on the way out
+        ((list? value) (list->vector (map host-wire-payload value)))
+        (else value)))
+
+;; The session whose turn is running, bound while the backend prompt call is in progress.
+;; A component that asks a human (approval, ask-user) is called from inside that turn, so the
+;; answerer can resolve the session without being told it.
+(define current-turn-session (make-parameter #f))
+
+(define (host-answerer h session-id write!)
+  "An answerer over a session's attached connections, for the components that ask a human.
+
+   eutopia-approval's `approval-await` takes an answerer — a procedure of one request answering
+   allow-once / allow-always / refuse, or absent. eutopia-tool-ask-user's `ask-once` takes one
+   answering an answer value, skipped, timed-out, or no-answer. Both map onto the same round
+   trip: a `session/request` sent to every connection attached to SESSION-ID
+   (session-ownership.md). This is the bridge — the host owns the connections, so the host
+   hands the customer the procedure that asks them.
+
+   Called with no arguments it is a question; called with a request it is an approval when the
+   request names an operation. SESSION-ID #f means the session whose turn is running:
+   `prompt` binds `current-turn-session` around the backend call, so one answerer serves every
+   session the deployment opens.
+
+   WRITE! is the wire's: (write! id kind payload connection). An approval answers with the
+   option key (a string on the wire) as a symbol; nobody answering is `absent`, which
+   approval-await turns into a refusal by absence (approval.md). A question answers what the
+   surface said, `skipped` when it skipped, `timed-out` when nobody took it."
+  (lambda args
+    (let* ((request (and (pair? args) (car args)))
+           (approval? (and (pair? request) (pair? (assq 'operation request))))
+           (sid (or session-id (current-turn-session)))
+           (kind (if approval? 'approval 'question))
+           (answer (and sid (host-request h sid kind request write!))))
+      (cond
+       ((not answer) (if approval? 'absent 'timed-out))
+       (approval? (if (string? answer) (string->symbol answer) answer))
+       (else answer)))))
+
+(define (host-settle! h id answer)
+  "Settle a pending request with an answer from one recipient."
+  (connections-settle! (host-attachments h) id answer))
 
 ;;; The backend is a list of (operation . procedure), the shape every surface of this harness
 ;;; uses. Asking for an operation it does not carry is a construction failure rather than a
@@ -271,18 +448,98 @@ backend says whether that session still exists."
                                   (mapping-created row)
                                   (current-time))))))
 
+;;; ---------------------------------------------------------------------------
+;;; Session ownership (session-ownership.md)
+;;; ---------------------------------------------------------------------------
+;;;
+;;; One session has one writer at a time, and a writer is held for a turn: the claim begins
+;;; when a turn is admitted and ends when the turn reaches its terminal state, is cancelled,
+;;; or the connection that holds it goes away. Attaching is not writing — any number of
+;;; observers attach, and an idle session has no writer, so whichever connection asks first
+;;; gets the turn. A claim is runtime state: it is not part of any record.
+
+(define-record-type <claim-refusal>
+  (make-claim-refusal session holder since message)
+  host-claim-refusal?
+  (session host-claim-refusal-session)
+  (holder host-claim-refusal-holder)
+  (since host-claim-refusal-since)
+  (message host-claim-refusal-message))
+
+(define (claim-holder-of h session)
+  "The (holder . since) pair the session's claim carries, or #f."
+  (let ((p (assq session (host-claims h))))
+    (and p (cdr p))))
+
+(define (host-claim h session holder)
+  "Try to take the session for HOLDER. Answers #t when taken (or already held by HOLDER —
+  re-entrancy, not a second writer), a <claim-refusal> when another holder has it.
+
+  A claim that cannot be proven free is not free: an unreadable claim table refuses."
+  (let ((held (claim-holder-of h session)))
+    (cond
+     ((not held)
+      (set-host-claims! h (cons (cons session (cons holder (current-time))) (host-claims h)))
+      #t)
+     ((eq? (car held) holder)
+      #t)
+     (else
+      (make-claim-refusal session (car held) (cdr held)
+                          (format #f "this session is being written by ~a (since ~a); another connection has it — observe it there, or take it over"
+                                  (car held) (cdr held)))))))
+
+(define (host-release! h session holder)
+  "Release SESSION's claim when HOLDER is the one that holds it. A claim another holder took
+  over is left alone."
+  (let ((held (claim-holder-of h session)))
+    (when (and held (eq? (car held) holder))
+      (set-host-claims! h (remove (lambda (p) (eq? (car p) session)) (host-claims h))))
+    #t))
+
+(define (host-claim-of h session)
+  "What `host-claim` recorded for SESSION: (holder . since), or #f when the session is idle."
+  (claim-holder-of h session))
+
 (define (prompt h session-id text . options)
   "\"A turn result, resolving at the turn's terminal state.\" The host wraps what the backend
-answered: a control operation returns a value, never a stream."
-  (let* ((options (if (null? options) '() (car options)))
-         (hook (host-prompt-hook h))
-         (state (if hook
-                    (hook h session-id text options)
-                    ((backend-op h 'prompt) (session-id-value session-id) text options))))
-    (make-turn-result state text)))
+answered: a control operation returns a value, never a stream.
 
-(define (cancel h session-id)
-  ((backend-op h 'cancel) (session-id-value session-id)))
+   The turn is admitted under a claim (session-ownership.md): a second writer is refused
+   with the holder named, and the claim is released when the turn ends. HOLDER comes from
+   the options alist when the caller has one — an adapter's connection is the natural
+   holder — and defaults to `direct`, the in-process caller. The same holder re-entering
+   is not a second writer."
+  (let* ((options (if (null? options) '() (car options)))
+         (holder (or (let ((p (and (list? options) (assq 'holder options))))
+                       (and p (cdr p)))
+                     'direct))
+         (claim (host-claim h (session-id-value session-id) holder)))
+    (if (host-claim-refusal? claim)
+        claim
+        (dynamic-wind
+          (lambda () #t)
+          (lambda ()
+            (let* ((hook (host-prompt-hook h))
+                   (state (parameterize ((current-turn-session (session-id-value session-id)))
+                            (if hook
+                                (hook h session-id text options)
+                                ((backend-op h 'prompt) (session-id-value session-id) text options)))))
+              (make-turn-result state text)))
+          (lambda () (host-release! h (session-id-value session-id) holder))))))
+
+(define (cancel h session-id . options)
+  "Cancel the turn SESSION-ID is running. Cancelling is a write on the session, so it needs
+   the turn claim: the holder cancels its own turn; another connection is refused with the
+   holder named. A session nobody is writing has nothing to cancel."
+  (let* ((options (if (null? options) '() (car options)))
+         (holder (or (let ((p (and (list? options) (assq 'holder options))))
+                       (and p (cdr p)))
+                     'direct))
+         (held (claim-holder-of h (session-id-value session-id))))
+    (if (and held (not (eq? (car held) holder)))
+        (make-claim-refusal (session-id-value session-id) (car held) (cdr held)
+                            (format #f "this session is being written by ~a (since ~a); only that connection can cancel its turn" (car held) (cdr held)))
+        ((backend-op h 'cancel) (session-id-value session-id)))))
 
 (define (close-session h session-id)
   "\"History is kept\" — the mapping is dropped from the live set, the session is closed."
@@ -314,24 +571,75 @@ answered: a control operation returns a value, never a stream."
       (mapping-drop! (host-store h) protocol external))
     #t))
 
-(define (rewind h protocol external sequence)
-  "\"The caller's key now maps to the branch.\" The old session stays addressable by the id the
-answer carries, so a caller can close it."
-  (let* ((previous (and (mapping-ref (host-store h) protocol external)
-                        (mapping-internal (mapping-ref (host-store h) protocol external))))
-         (id (backend-create! h '()))
+(define (rewind h protocol external at text)
+  "\"The caller's key now maps to the branch.\" AT is the entry id of the user input being
+acted on, and TEXT is the new input; the branch is where the caller's key now points and the
+old session stays addressable, archived, by the id the answer carries."
+  (let* ((row (mapping-ref (host-store h) protocol external))
+         (previous (and row (mapping-internal row)))
+         (id (if (assq 'rewind (host-backend h))
+                 ((backend-op h 'rewind) (session-id-value previous) at text)
+                 (backend-create! h '())))
          (created (current-time)))
     (mapping-set! (host-store h) protocol external
                   (make-mapping (make-session-id id (default-model-selection)) created created))
     (list (cons 'session (make-session-id id (default-model-selection)))
           (cons 'previous previous))))
 
-(define (select-model h session-id provider model reasoning)
-  "\"All three values are required.\""
-  (unless (and provider model reasoning)
-    (error "protocol-host: select-model needs a provider, a model and a reasoning effort"))
-  ((backend-op h 'select-model) (session-id-value session-id) provider model reasoning)
-  'selected)
+(define (fork h protocol external at)
+  "Branch a session at a completed turn: a new session whose record keeps every entry before AT.
+The source session is unchanged, and the caller's key still names it — a fork is a new session
+the interface opens as a new tab, not a replacement for the current one."
+  (let* ((row (mapping-ref (host-store h) protocol external))
+         (source (and row (mapping-internal row)))
+         (id (if (assq 'fork (host-backend h))
+                 ((backend-op h 'fork) (session-id-value source) at)
+                 (error "protocol-host: the backend has no fork"))))
+    (list (cons 'session (make-session-id id (default-model-selection)))
+          (cons 'previous source))))
+
+(define (history h session-id cursor limit order)
+  "One page of the session's projected history. CURSOR is opaque; LIMIT defaults to 100 and
+is capped at 500; ORDER is `latest` (the default) or `oldest`. A stale cursor answers
+`reset`."
+  (let ((cap (min (or limit 100) 500))
+        (ord (or order 'latest)))
+    (unless (memq ord '(latest oldest))
+      (error "protocol-host: history order is latest or oldest" ord))
+    ((backend-op h 'history) (session-id-value session-id) cursor cap ord)))
+
+(define (models h)
+  "The models the deployment offers: each with its own description."
+  (if (assq 'models (host-backend h))
+      ((backend-op h 'models))
+      '()))
+
+(define (config-describe h)
+  "The deployment's configuration, as the data a surface shows (protocol.md §Configuration).
+
+   A backend that carries no configuration answers (): the deployment has none to describe,
+   which is not an error."
+  (if (assq 'config-describe (host-backend h))
+      ((backend-op h 'config-describe))
+      '()))
+
+(define (config-set h component field value)
+  "Change one field of one component's configuration, and answer the field's new value.
+
+   The write is the document's, whole and atomic (a deployment whose config-editor refuses the
+   value leaves the document unchanged rather than half-written)."
+  (if (assq 'config-set (host-backend h))
+      ((backend-op h 'config-set) component field value)
+      (error "protocol-host: the backend has no config-set")))
+
+(define (select-model h session-id provider model . reasoning)
+  "\"All three values are required\" — reasoning is optional: omitted, the deployment
+default is used."
+  (let ((effort (if (null? reasoning) #f (car reasoning))))
+    (unless (and provider model)
+      (error "protocol-host: select-model needs a provider and a model"))
+    ((backend-op h 'select-model) (session-id-value session-id) provider model effort)
+    'selected))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Adapters and UI clients
@@ -369,7 +677,7 @@ answer carries, so a caller can close it."
 ;;; ---------------------------------------------------------------------------
 
 (define (component-provides) '(eutopia-protocol-host))
-(define (component-version) "0.2.0")
+(define (component-version) "0.5.0")
 
 (define (session-source-of ctx)
   "The sessions source, read from CTX when it is asked for.
@@ -416,11 +724,18 @@ answer carries, so a caller can close it."
                     (let ((s (session-of id)))
                       (and s ((op 'live?) s) #t))))
      (cons 'prompt (lambda (id text options)
-                     (let ((s (session-of id)))
+                     (let* ((s (session-of id))
+                            ;; input-modes.md: a mode travels with the message. A backend
+                            ;; that takes one gets it; one that does not takes text alone.
+                            (mode (let ((p (and (list? options) (assq 'mode options))))
+                                    (and p (cdr p))))
+                            (rest (if (and mode (memq 'mode (map car (source))))
+                                      (list (list (cons 'mode mode)))
+                                      '())))
                        (cond ((not s) 'closed)
                              ((not ((op 'live?) s)) 'closed)
                              (else
-                              (let ((answer ((op 'prompt) s text)))
+                              (let ((answer (apply (op 'prompt) s text rest)))
                                 (if (and (pair? answer) (eq? (car answer) 'failed))
                                     'failed 'done)))))))
      (cons 'cancel (lambda (id) 'unchanged))
@@ -429,7 +744,43 @@ answer carries, so a caller can close it."
                       (when entry ((op 'close) (cdr entry)) (forget id)))
                     'closed))
      (cons 'delete (lambda (id) (forget id) #t))
-     (cons 'select-model (lambda (id provider model reasoning) #f)))))
+     (cons 'select-model (lambda (id provider model reasoning) #f))
+     ;; The 0.6.0 operations: the source the program provides carries them (eutopia's
+     ;; program.md); a source that does not is a deployment without them, not an error.
+     (cons 'history (lambda (id cursor limit order)
+                      (let ((s (session-of id)))
+                        (if (and s (memq 'history (map car (source))))
+                            ((op 'history) s cursor limit order)
+                            (list (cons 'items '()) (cons 'cursor #f)
+                                  (cons 'has_more #f) (cons 'reset #f))))))
+     (cons 'fork (lambda (id at)
+                   (let ((s (session-of id)))
+                     (if (and s (memq 'fork (map car (source))))
+                         ((op 'fork) s at)
+                         (error "protocol-host: the session source has no fork")))))
+     (cons 'rewind (lambda (id at text)
+                     (let ((s (session-of id)))
+                       (if (and s (memq 'rewind (map car (source))))
+                           ((op 'rewind) s at text)
+                           (error "protocol-host: the session source has no rewind")))))
+     (cons 'models (lambda ()
+                     ;; protocol.md §Models: the source the program provides carries the
+                     ;; deployment's model list (its `models` config entry); a source that
+                     ;; does not is a deployment that offers none.
+                     (if (memq 'models (map car (source)))
+                         (catch #t (lambda () ((op 'models))) (lambda (k . a) '()))
+                         '())))
+     ;; protocol.md §Configuration: the deployment's configuration as data. A source that does
+     ;; not carry one answers (): nothing to describe, not an error.
+     (cons 'config-describe (lambda ()
+                              (if (memq 'config-describe (map car (source)))
+                                  (catch #t (lambda () ((op 'config-describe)))
+                                           (lambda (k . a) '()))
+                                  '())))
+     (cons 'config-set (lambda (component field value)
+                         (if (memq 'config-set (map car (source)))
+                             ((op 'config-set) component field value)
+                             (error "protocol-host: the session source has no config-set")))))))
 
 (define (protocol-host-service host)
   "What a consumer of this component may call: the host itself, by the operations it offers."
@@ -437,12 +788,19 @@ answer carries, so a caller can close it."
         (cons 'ensure-session (lambda (protocol external . rest)
                                 (apply ensure-session host protocol external rest)))
         (cons 'prompt (lambda (session-id . rest) (apply prompt host session-id rest)))
-        (cons 'cancel (lambda (session-id) (cancel host session-id)))
+        (cons 'cancel (lambda (session-id . rest) (apply cancel host session-id rest)))
         (cons 'close (lambda (session-id) (close-session host session-id)))
         (cons 'list (lambda (protocol . rest) (apply list-sessions host protocol rest)))
         (cons 'delete (lambda (protocol external) (delete-session host protocol external)))
-        (cons 'select-model (lambda (session-id provider model reasoning)
-                              (select-model host session-id provider model reasoning)))
+        (cons 'select-model (lambda (session-id provider model . reasoning)
+                              (apply select-model host session-id provider model reasoning)))
+        (cons 'fork (lambda (protocol external at) (fork host protocol external at)))
+        (cons 'rewind (lambda (protocol external at text) (rewind host protocol external at text)))
+        (cons 'history (lambda (session-id cursor limit order)
+                         (history host session-id cursor limit order)))
+        (cons 'models (lambda () (models host)))
+        (cons 'config-describe (lambda () (config-describe host)))
+        (cons 'config-set (lambda (component field value) (config-set host component field value)))
         (cons 'host host)))
 
 (define (protocol-host-effect-body ctx config)
