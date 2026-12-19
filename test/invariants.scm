@@ -933,6 +933,9 @@
   (let* ((out (open-output-string))
          (in (open-input-string
               (string-append
+               "<hello id=\"20261219_a3f19c2b7c4d8e9f\">"
+               "<protocol>0.0.1</protocol><kind>ui-server</kind>"
+               "<capabilities><item>streaming</item></capabilities></hello>"
                "<session-new id=\"20261219_a3f19c2b7c4d8e9f\">"
                "<session>client-key</session></session-new>"
                "<session-list id=\"20261219_a3f19c2b7c4d8e9f\"/>")))
@@ -941,8 +944,20 @@
     (direct-serve serving in out)
     (let ((text (get-output-string out)))
       (and (if (string-contains text "session-1") #t #f)
-           ;; no error element for either call
+           ;; no error element for any call
            (if (string-contains text "<error") #f #t)
+           #t))))
+
+
+(check-that "a method before hello is refused"
+  (let* ((out (open-output-string))
+         (in (open-input-string
+              "<session-list id=\"20261219_a3f19c2b7c4d8e9f\"/>"))
+         (h (fresh-host))
+         (serving (direct-serving-of h in out)))
+    (direct-serve serving in out)
+    (let ((text (get-output-string out)))
+      (and (if (string-contains text "failed-precondition") #t #f)
            #t))))
 
 
