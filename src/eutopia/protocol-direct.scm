@@ -147,7 +147,7 @@
 ;;; record.
 
 (define-record-type <serving>
-  (make-direct-serving host in out id attachments)
+  (make-direct-serving host in out id attachments message-id)
   direct-serving?
   (host serving-host)
   (attachments serving-attachments)
@@ -159,9 +159,26 @@
   (seq serving-seq set-serving-seq!)       ; (session-id . next) pairs
   (attached serving-attached0 set-serving-attached!)   ; the session ids this connection is on
   (greeted serving-greeted0 set-serving-greeted!)      ; has a hello been answered?
+  ;; The message id of the text delta being streamed: the pieces of one message share it
+  ;; (protocol.md §Updates: "the pieces of one message share a message-id"), and a `done`
+  ;; event ends the message, so the next text delta starts a new one.
+  (message-id serving-message-id set-serving-message-id!)
   (reqids serving-reqids0 set-serving-reqids!))        ; wire-id -> host-id for our requests
 
 (define (serving-greeted? serving) (and (serving-greeted0 serving) #t))
+
+(define (serving-message-id-for! serving event)
+  "The message id a text delta EVENT belongs to: the message it is already streaming, or a
+   fresh one. A non-text event that ends the turn (`done`) clears it."
+  (let ((kind (event-kind event)))
+    (cond
+     ((eq? kind 'text)
+      (or (serving-message-id serving)
+          (let ((id (next-message-id!)))
+            (set-serving-message-id! serving id)
+            id)))
+     ((memq kind '(done tool-call)) (set-serving-message-id! serving #f) #f)
+     (else #f))))
 
 (define (serving-attached serving)
   "The session ids this connection is attached to (() until it attaches)."
@@ -247,6 +264,25 @@
     (or (and row (mapping-internal row))
         (ensure-session host protocol external))))
 
+(define (session-by-own-id host protocol key)
+  "The session the protocol's own identifier KEY names, or #f. session-new answers that
+   identifier (protocol.md §Session: it allocates a session identifier), and every later
+   call names the session by it — not by a caller-chosen external key."
+  (and (string? key)
+       (let ((hit (find (lambda (row)
+                          (let ((internal (assq 'internal row)))
+                            (and internal
+                                 (let ((sid (cdr internal)))
+                                   (and (session-id? sid)
+                                        (equal? (string->symbol key) (session-id-value sid)))))))
+                        (list-sessions host protocol #t))))
+         (and hit (cdr (assq 'internal hit))))))
+
+(define (resolve-session host protocol key)
+  "The session a <session> value names: its own identifier first, an external key after."
+  (or (session-by-own-id host protocol key)
+      (lookup host protocol key)))
+
 ;;; protocol.md (Session list): session-list answers { items, cursor, has_more }, each item
 ;;; { id, state, lastActivity, title }. The host lists mapping rows (internal, created,
 ;;; activity) — the mapping being listed, not the session — so this is where a row becomes
@@ -278,10 +314,16 @@
   "One protocol method, as the host operation it names. METHOD is the message's element
 name, kebab-case: `session-prompt` for a method the document names `session/prompt`."
   (define host (serving-host serving))
-  (define (sid params) (lookup host 'protocol (param params "session" #f)))
+  (define (sid params) (resolve-session host 'protocol (param params "session" #f)))
   (cond
    ((string=? method "session-new")
-    (wire (ensure-session host 'protocol (param params "session" #f))))
+    ;; protocol.md §Session: session-new allocates a session identifier - a new session,
+    ;; never a resume. (An external key, when the wire carries one, is kept as the name
+    ;; that key maps to; the identifier answered is the new session's own.)
+    (let ((key (param params "session" #f)))
+      (if key
+          (wire (ensure-session host 'protocol key))
+          (wire (new-session host 'protocol)))))
    ((string=? method "session-attach")
     (let* ((session (sid params))
            (cursor (param params "cursor" #f))
@@ -403,9 +445,12 @@ name, kebab-case: `session-prompt` for a method the document names `session/prom
     (force-output out)))
 
 (define (direct-write-update serving session-id event)
-  "One event as a `session-update` document on this connection's output, with `seq`."
+  "One event as a `session-update` document on this connection's output, with `seq`.
+   A text delta's `message-id` is shared by the pieces of the message it belongs to
+   (protocol.md §Updates); a `done` event ends that message."
   (let* ((n (next-seq! serving session-id))
-         (frame (wire-update serving event (next-message-id!)))
+         (mid (serving-message-id-for! serving event))
+         (frame (wire-update serving event mid))
          (frame (cons (list 'seq n)
                       (filter (lambda (p) (not (equal? (car p) 'seq))) frame))))
     (display
@@ -609,7 +654,7 @@ document carrying an id and a result child is a client's answer to a server requ
 (define* (protocol-direct-service host in out #:optional attachments)
   "What a consumer of this component may call: the serving over HOST on a connection.
    ATTACHMENTS is the eutopia-attachment service, when the deployment has one."
-  (let ((serving (make-direct-serving host in out (fresh-holder) attachments)))
+  (let ((serving (make-direct-serving host in out (fresh-holder) attachments #f)))
     (list 'service
           (cons 'serving serving)
           (cons 'serve (lambda () (direct-serve serving in out)))

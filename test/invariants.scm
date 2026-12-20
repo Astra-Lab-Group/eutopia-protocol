@@ -1022,7 +1022,7 @@
                "</attachment-commit>")))
          (h (fresh-host))
          (serving (direct-serve (make-direct-serving h in out "test-conn"
-                                                     (fake-attachment-service))
+                                                     (fake-attachment-service) #f)
                                 in out)))
     (let ((text (get-output-string out)))
       (and (if (string-contains text "<upload-id>up-1</upload-id>") #t #f)

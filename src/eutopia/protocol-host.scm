@@ -11,7 +11,7 @@
   #:use-module (ice-9 threads)
   #:use-module (eutopia cordis)
   #:export (make-protocol-host host-restart
-            ensure-session prompt cancel close-session list-sessions
+            ensure-session new-session prompt cancel close-session list-sessions
             delete-session rewind fork select-model history models
             config-describe config-set
             host-mapping mapping-internal mapping-created mapping-activity
@@ -441,6 +441,16 @@ backend says whether that session still exists."
         (mapping-set! store protocol external fresh)
         (mapping-internal fresh))))))
 
+(define (new-session h protocol)
+  "A session that has not existed before: always a fresh one, and its own identifier is what
+the caller names it by from then on. protocol.md §Session: `session-new` allocates a session
+identifier; it does not resume one. The mapping keeps its row so the session stays listed."
+  (let* ((id (backend-create! h '()))
+         (created (current-time))
+         (fresh (make-mapping (make-session-id id (default-model-selection)) created created)))
+    (mapping-set! (host-store h) protocol id fresh)
+    (mapping-internal fresh)))
+
 (define (host-mapping h protocol external)
   "The row the key names, or #f."
   (mapping-ref (host-store h) protocol external))
@@ -703,10 +713,17 @@ default is used."
    mapping, not the cells) is resumed from the source, which loads the record the earlier
    process wrote. The seven operations the host expects; cancel, delete and select-model
    are no-ops."
-  (let ((cells '()) (n 0))
+  (let ((cells '()))
+    ;; protocol.md §Transport: an id is a UTC date, an underscore and sixteen hex digits.
+    ;; The session identifier is such an id: it names the session and is never reused.
     (define (fresh-id)
-      (set! n (+ n 1))
-      (string->symbol (string-append "session-" (number->string n))))
+      (let* ((day (strftime "%Y%m%d" (gmtime (current-time))))
+             (hex "0123456789abcdef"))
+        (string->symbol
+         (let loop ((n 16) (acc '()))
+           (if (zero? n)
+               (string-append day "_" (list->string acc))
+               (loop (- n 1) (cons (string-ref hex (random 16)) acc)))))))
     (define (source) (session-source-of ctx))
     (define (op name) (cdr (assq name (source))))
     (define (forget id)
@@ -792,6 +809,7 @@ default is used."
   (list 'service
         (cons 'ensure-session (lambda (protocol external . rest)
                                 (apply ensure-session host protocol external rest)))
+        (cons 'new-session (lambda (protocol) (new-session host protocol)))
         (cons 'prompt (lambda (session-id . rest) (apply prompt host session-id rest)))
         (cons 'cancel (lambda (session-id . rest) (apply cancel host session-id rest)))
         (cons 'close (lambda (session-id) (close-session host session-id)))

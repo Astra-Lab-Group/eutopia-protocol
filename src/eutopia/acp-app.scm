@@ -68,8 +68,14 @@ reach it, so a bundle without the access row cannot produce one."
         (close (cdr (assq 'close sessions)))
         (cells '()) (n 0))
     (define (fresh-id)
-      (set! n (+ n 1))
-      (string->symbol (string-append "session-" (number->string n))))
+      ;; protocol.md §Transport: an id is a UTC date, an underscore, sixteen hex digits.
+      (let* ((day (strftime "%Y%m%d" (gmtime (current-time))))
+             (hex "0123456789abcdef"))
+        (string->symbol
+         (let loop ((n 16) (acc '()))
+           (if (zero? n)
+               (string-append day "_" (list->string acc))
+               (loop (- n 1) (cons (string-ref hex (random 16)) acc)))))))
     (define (forget id)
       (set! cells (filter (lambda (e) (not (eq? (car e) id))) cells)))
     (list
