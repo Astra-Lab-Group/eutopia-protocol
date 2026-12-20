@@ -760,7 +760,15 @@ default is used."
                               (let ((answer (apply (op 'prompt) s text rest)))
                                 (if (and (pair? answer) (eq? (car answer) 'failed))
                                     'failed 'done)))))))
-     (cons 'cancel (lambda (id) 'unchanged))
+     (cons 'cancel (lambda (id)
+                     ;; protocol.md §Session: a cancel stops the turn that is running and
+                     ;; answers that it did. A source that carries a cancel does the work
+                     ;; (the program's session source stops the loop and keeps the record);
+                     ;; one that does not answers `unchanged` — nothing to cancel.
+                     (let ((s (session-of id)))
+                       (if (and s (memq 'cancel (map car (source))))
+                           (catch #t (lambda () ((op 'cancel) s)) (lambda (k . a) 'unchanged))
+                           'unchanged))))
      (cons 'close (lambda (id)
                     (let ((entry (assq id cells)))
                       (when entry ((op 'close) (cdr entry)) (forget id)))
