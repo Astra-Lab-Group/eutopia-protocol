@@ -14,6 +14,7 @@
   #:use-module (ice-9 format)
   #:use-module (ice-9 rdelim)
   #:use-module (ice-9 textual-ports)
+  #:use-module (ice-9 threads)
   #:use-module (sxml simple)
   #:use-module (eutopia cordis)
   #:use-module (eutopia protocol-host)
@@ -147,7 +148,7 @@
 ;;; record.
 
 (define-record-type <serving>
-  (make-direct-serving host in out id attachments message-id)
+  (make-direct-serving host in out id attachments message-id write-lock)
   direct-serving?
   (host serving-host)
   (attachments serving-attachments)
@@ -163,9 +164,17 @@
   ;; (protocol.md §Updates: "the pieces of one message share a message-id"), and a `done`
   ;; event ends the message, so the next text delta starts a new one.
   (message-id serving-message-id set-serving-message-id!)
+  ;; protocol.md §Transport: one writer per connection - replies and notifications go on
+  ;; the same stream, in the order produced, and two threads writing would interleave
+  ;; partial documents. A method runs on its own thread now, so every write takes this.
+  (write-lock serving-write-lock)
   (reqids serving-reqids0 set-serving-reqids!))        ; wire-id -> host-id for our requests
 
 (define (serving-greeted? serving) (and (serving-greeted0 serving) #t))
+
+(define (serving-write! serving thunk)
+  "Run THUNK (one complete document on the serving's out port) under the write lock."
+  (with-mutex (serving-write-lock serving) (thunk)))
 
 (define (serving-message-id-for! serving event)
   "The message id a text delta EVENT belongs to: the message it is already streaming, or a
@@ -441,16 +450,19 @@ name, kebab-case: `session-prompt` for a method the document names `session/prom
   (let* ((wid (new-id))
          (out (cadr connection)))
     (set-serving-reqids! serving (cons (cons wid hid) (or (serving-reqids0 serving) '())))
-    (display
-     (sxml->text
-      `(session-request (@ (id ,wid) (xmlns ,*namespace*))
-                        (kind ,(symbol->string kind))
-                        ;; the payload is host data (an alist); wire turns it into SXML
-                        ;; elements. host-wire-payload answers an alist of dotted pairs,
-                        ;; which sxml->xml cannot walk (it for-eaches and trips on the pair).
-                        (request ,@(if (list? (wire payload)) (wire payload) (list (wire payload))))))
-     out)
-    (force-output out)))
+    (serving-write!
+     serving
+     (lambda ()
+       (display
+        (sxml->text
+         `(session-request (@ (id ,wid) (xmlns ,*namespace*))
+                           (kind ,(symbol->string kind))
+                           ;; the payload is host data (an alist); wire turns it into SXML
+                           ;; elements. host-wire-payload answers an alist of dotted pairs,
+                           ;; which sxml->xml cannot walk (it for-eaches and trips on the pair).
+                           (request ,@(if (list? (wire payload)) (wire payload) (list (wire payload))))))
+        out)
+       (force-output out)))))
 
 (define (direct-write-update serving session-id event)
   "One event as a `session-update` document on this connection's output, with `seq`.
@@ -461,19 +473,25 @@ name, kebab-case: `session-prompt` for a method the document names `session/prom
          (frame (wire-update serving event mid))
          (frame (cons (list 'seq n)
                       (filter (lambda (p) (not (equal? (car p) 'seq))) frame))))
-    (display
-     (sxml->text
-      `(session-update (@ (xmlns ,*namespace*)) ,@frame))
-     (serving-out serving))
-    (force-output (serving-out serving))))
+    (serving-write!
+     serving
+     (lambda ()
+       (display
+        (sxml->text
+         `(session-update (@ (xmlns ,*namespace*)) ,@frame))
+        (serving-out serving))
+       (force-output (serving-out serving))))))
 
 (define (direct-write-capability-refresh serving)
   "The `capability-refresh` notification: the server's capability set has changed, so the
    client sends hello again (protocol.md §Handshake)."
-  (display
-   (sxml->text `(capability-refresh (@ (xmlns ,*namespace*))))
-   (serving-out serving))
-  (force-output (serving-out serving)))
+  (serving-write!
+   serving
+   (lambda ()
+     (display
+      (sxml->text `(capability-refresh (@ (xmlns ,*namespace*))))
+      (serving-out serving))
+     (force-output (serving-out serving)))))
 
 (define (direct-notifier serving session-id)
   "The writer a deployment's event sink calls for SESSION-ID: one session/update per event.
@@ -567,20 +585,25 @@ as its attribute and a `<result>` or `<error>` child."
 (define* (direct-serve serving #:optional (in (current-input-port)) (out (current-output-port)))
   "Serve one direct connection until its input ends. One message is one XML document; a
 document carrying an id and a result child is a client's answer to a server request."
-  (let loop ()
-    (let ((doc (catch #t (lambda () (read-document in)) (lambda (key . args) #f))))
-      (cond
-       ((eof-object? doc)
-        ;; A connection that ended is no longer attached to anything.
-        (for-each (lambda (session-id)
-                    (host-detach! (serving-host serving) session-id (serving-id serving)))
-                  (serving-attached serving)))
-       ((not doc)
-        ;; Not a document: the parser did not consume it. Drop a line so the loop advances.
-        (read-line in)
-        (loop))
-       (else
-        (let* ((name (symbol->string (car doc)))
+  (let ((workers '()))   ; the method threads in flight; joined when the input ends
+    (let loop ()
+      (let ((doc (catch #t (lambda () (read-document in)) (lambda (key . args) #f))))
+        (cond
+         ((eof-object? doc)
+          ;; A connection that ended is no longer attached to anything. Let the methods
+          ;; already running finish and write their replies before this returns: a
+          ;; synchronous caller (a test, a launcher) reads the port afterwards.
+          (for-each (lambda (th) (catch #t (lambda () (join-thread th)) (lambda (k . a) #f)))
+                    workers)
+          (for-each (lambda (session-id)
+                      (host-detach! (serving-host serving) session-id (serving-id serving)))
+                    (serving-attached serving)))
+         ((not doc)
+          ;; Not a document: the parser did not consume it. Drop a line so the loop advances.
+          (read-line in)
+          (loop))
+         (else
+          (let* ((name (symbol->string (car doc)))
                (has-attrs? (and (pair? (cdr doc)) (pair? (cadr doc))
                                 (eq? (car (cadr doc)) '@)))
                (attrs (if has-attrs? (cdr (cadr doc)) '()))
@@ -644,16 +667,26 @@ document carrying an id and a result child is a client's answer to a server requ
              out)
             (force-output out))
            (else
-            (let* ((reply (direct-reply serving name children id))
-                   (element (list (car reply) (cdr reply))))
-              (display
-               (sxml->text
-                (list (string->symbol name)
-                      (list '@ (list 'id (or id "")) (list 'xmlns *namespace*))
-                      element))
-               out)
-              (force-output out)))))
-        (loop)))))
+            ;; protocol.md §Transport: a connection serves while it pushes. The method's
+            ;; work may block (a prompt waiting on an approval), so it runs on its own
+            ;; thread and the reading loop goes straight back to the port. The reply is
+            ;; written under the serving's write lock (one writer per connection).
+            (let ((th (call-with-new-thread
+                       (lambda ()
+                         (let* ((reply (direct-reply serving name children id))
+                                (element (list (car reply) (cdr reply))))
+                           (serving-write!
+                            serving
+                            (lambda ()
+                              (display
+                               (sxml->text
+                                (list (string->symbol name)
+                                      (list '@ (list 'id (or id "")) (list 'xmlns *namespace*))
+                                      element))
+                               out)
+                              (force-output out))))))))
+              (set! workers (cons th workers))))))
+        (loop))))))
   #t)
 ;;; ---------------------------------------------------------------------------
 ;;; The component
@@ -662,7 +695,7 @@ document carrying an id and a result child is a client's answer to a server requ
 (define* (protocol-direct-service host in out #:optional attachments)
   "What a consumer of this component may call: the serving over HOST on a connection.
    ATTACHMENTS is the eutopia-attachment service, when the deployment has one."
-  (let ((serving (make-direct-serving host in out (fresh-holder) attachments #f)))
+  (let ((serving (make-direct-serving host in out (fresh-holder) attachments #f (make-mutex))))
     (list 'service
           (cons 'serving serving)
           (cons 'serve (lambda () (direct-serve serving in out)))
