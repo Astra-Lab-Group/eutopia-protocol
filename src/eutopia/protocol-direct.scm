@@ -318,12 +318,17 @@ name, kebab-case: `session-prompt` for a method the document names `session/prom
   (cond
    ((string=? method "session-new")
     ;; protocol.md §Session: session-new allocates a session identifier - a new session,
-    ;; never a resume. (An external key, when the wire carries one, is kept as the name
-    ;; that key maps to; the identifier answered is the new session's own.)
-    (let ((key (param params "session" #f)))
-      (if key
-          (wire (ensure-session host 'protocol key))
-          (wire (new-session host 'protocol)))))
+    ;; never a resume - and attaches the connection that opened it ("session-new attaches
+    ;; as well"). (An external key, when the wire carries one, is kept as the name that key
+    ;; maps to; the identifier answered is the new session's own.)
+    (let* ((key (param params "session" #f))
+           (session (if key
+                        (ensure-session host 'protocol key)
+                        (new-session host 'protocol)))
+           (sid (session-id-value session)))
+      (host-attach! host sid (list (serving-id serving) (serving-out serving)))
+      (set-serving-attached! serving (cons sid (serving-attached serving)))
+      (wire session)))
    ((string=? method "session-attach")
     (let* ((session (sid params))
            (cursor (param params "cursor" #f))
@@ -440,7 +445,10 @@ name, kebab-case: `session-prompt` for a method the document names `session/prom
      (sxml->text
       `(session-request (@ (id ,wid) (xmlns ,*namespace*))
                         (kind ,(symbol->string kind))
-                        (request ,(host-wire-payload payload))))
+                        ;; the payload is host data (an alist); wire turns it into SXML
+                        ;; elements. host-wire-payload answers an alist of dotted pairs,
+                        ;; which sxml->xml cannot walk (it for-eaches and trips on the pair).
+                        (request ,@(if (list? (wire payload)) (wire payload) (list (wire payload))))))
      out)
     (force-output out)))
 
