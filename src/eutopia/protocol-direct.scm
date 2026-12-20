@@ -247,6 +247,33 @@
     (or (and row (mapping-internal row))
         (ensure-session host protocol external))))
 
+;;; protocol.md (Session list): session-list answers { items, cursor, has_more }, each item
+;;; { id, state, lastActivity, title }. The host lists mapping rows (internal, created,
+;;; activity) — the mapping being listed, not the session — so this is where a row becomes
+;;; the protocol's own summary. A state is derived from whether the session is live: a
+;;; session with no content yet is `blank`, one still held is `idle`; a row whose session
+;;; is no longer live is `archived`.
+
+(define (session-summaries host rows)
+  "The host's mapping rows as one session-list page: { items, cursor, has_more }."
+  (let ((items (map (lambda (row)
+                      (let* ((sid (cdr (assq 'internal row)))
+                             (activity (cdr (assq 'activity row)))
+                             (live (catch #t
+                                     (lambda () (and (host-session-live? host sid) #t))
+                                     (lambda (k . a) #f))))
+                        (list (cons 'id sid)
+                              (cons 'state (if live 'idle 'archived))
+                              (cons 'lastActivity activity)
+                              (cons 'title ""))))
+                    rows)))
+    ;; guile-json writes a list as an object and a vector as an array (an array is a
+    ;; vector on the way out, protocol-host.scm): a list of summaries is a vector here so
+    ;; the wire writes repeated <item> elements under <items>.
+    (list (cons 'items (list->vector items))
+          (cons 'cursor #f)
+          (cons 'has_more #f))))
+
 (define (direct-dispatch serving method params)
   "One protocol method, as the host operation it names. METHOD is the message's element
 name, kebab-case: `session-prompt` for a method the document names `session/prompt`."
@@ -282,7 +309,7 @@ name, kebab-case: `session-prompt` for a method the document names `session/prom
    ((string=? method "session-close")
     (wire (close-session host (sid params))))
    ((string=? method "session-list")
-    (wire (list-sessions host 'protocol #t)))
+    (wire (session-summaries host (list-sessions host 'protocol #t))))
    ((string=? method "session-models")
     (wire (models host)))
    ((string=? method "session-select-model")

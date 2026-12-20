@@ -15,6 +15,7 @@
             delete-session rewind fork select-model history models
             config-describe config-set
             host-mapping mapping-internal mapping-created mapping-activity
+            host-session-live?
             host-adapters register-adapter! find-adapter
             make-adapter register-ui-client! ui-client? adapter? adapter-id
             host-protocol-state turn-terminal?
@@ -394,6 +395,10 @@ how it is written, and this is the one conversion between the two."
 
 (define (backend-create! h selection)
   ((backend-op h 'open) selection))
+
+(define (host-session-live? h id)
+  "Whether the session ID names is still live in the backend."
+  (backend-live? h id))
 
 (define (backend-live? h id)
   ((backend-op h 'live?) (if (session-id? id) (session-id-value id) id)))
