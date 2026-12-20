@@ -386,10 +386,14 @@ name, kebab-case: `session-prompt` for a method the document names `session/prom
     (wire (select-model host (sid params) (param params "provider" #f)
                         (param params "model" #f) (param params "reasoning" #f))))
    ((string=? method "session-fork")
-    (wire (fork host 'protocol (param params "session" #f) (param params "at" #f))))
+    ;; the mapping is keyed by the session's own identifier (the value session-new answered,
+    ;; a symbol in the store) - the wire hands a string, so resolve it to the keyed value
+    (let ((s (sid params)))
+      (wire (fork host 'protocol (and s (session-id-value s)) (param params "at" #f)))))
    ((string=? method "session-rewind")
-    (wire (rewind host 'protocol (param params "session" #f) (param params "at" #f)
-                  (param params "text" ""))))
+    (let ((s (sid params)))
+      (wire (rewind host 'protocol (and s (session-id-value s)) (param params "at" #f)
+                    (param params "text" "")))))
    ((string=? method "config-describe")
     (wire (config-describe host)))
    ((string=? method "config-set")

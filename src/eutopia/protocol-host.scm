@@ -609,7 +609,12 @@ the interface opens as a new tab, not a replacement for the current one."
          (source (and row (mapping-internal row)))
          (id (if (assq 'fork (host-backend h))
                  ((backend-op h 'fork) (session-id-value source) at)
-                 (error "protocol-host: the backend has no fork"))))
+                 (error "protocol-host: the backend has no fork")))
+         (created (current-time)))
+    ;; the branch is a session of its own: a mapping row under its own identifier, so
+    ;; session-list names it and a later call addresses it
+    (mapping-set! (host-store h) protocol id
+                  (make-mapping (make-session-id id (default-model-selection)) created created))
     (list (cons 'session (make-session-id id (default-model-selection)))
           (cons 'previous source))))
 
