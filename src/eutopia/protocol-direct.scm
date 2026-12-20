@@ -295,20 +295,34 @@
 ;;; protocol.md (Session list): session-list answers { items, cursor, has_more }, each item
 ;;; { id, state, lastActivity, title }. The host lists mapping rows (internal, created,
 ;;; activity) — the mapping being listed, not the session — so this is where a row becomes
-;;; the protocol's own summary. A state is derived from whether the session is live: a
-;;; session with no content yet is `blank`, one still held is `idle`; a row whose session
-;;; is no longer live is `archived`.
+;;; the protocol's own summary. protocol.md §Session list: a state is `blank` (no content
+;;; yet), `running`, `idle`, or `archived` (set aside / not live).
+
+(define (session-state-of host sid)
+  "The protocol state of SESSION-ID: running while a turn holds it, blank when its
+   history is empty, idle otherwise; archived when the session is no longer live."
+  (let* ((key (if (session-id? sid) (session-id-value sid) sid))
+         (live (catch #t (lambda () (and (host-session-live? host sid) #t))
+                      (lambda (k . a) #f))))
+    (if (not live)
+        'archived
+        (let ((held (catch #t (lambda () (host-claim-of host key)) (lambda (k . a) #f))))
+          (if held
+              'running
+              (let* ((page (catch #t (lambda () (history host sid #f 1 'latest))
+                                  (lambda (k . a) #f)))
+                     (items (and page (let ((p (assq 'items page))) (if p (cdr p) '()))))
+                     (empty? (or (not (pair? items))
+                                 (and (vector? items) (zero? (vector-length items))))))
+                (if empty? 'blank 'idle)))))))
 
 (define (session-summaries host rows)
   "The host's mapping rows as one session-list page: { items, cursor, has_more }."
   (let ((items (map (lambda (row)
                       (let* ((sid (cdr (assq 'internal row)))
-                             (activity (cdr (assq 'activity row)))
-                             (live (catch #t
-                                     (lambda () (and (host-session-live? host sid) #t))
-                                     (lambda (k . a) #f))))
+                             (activity (cdr (assq 'activity row))))
                         (list (cons 'id sid)
-                              (cons 'state (if live 'idle 'archived))
+                              (cons 'state (session-state-of host sid))
                               (cons 'lastActivity activity)
                               (cons 'title ""))))
                     rows)))
