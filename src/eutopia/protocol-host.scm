@@ -744,8 +744,10 @@ default is used."
               resumed))))
     (list
      (cons 'open (lambda (selection)
+                   ;; the id the caller will address the session by; the source is handed
+                   ;; it so its record on disk is named by that id (resume: <id>.scm)
                    (let ((id (fresh-id)))
-                     (set! cells (cons (cons id ((op 'open))) cells))
+                     (set! cells (cons (cons id ((op 'open) id)) cells))
                      id)))
      (cons 'live? (lambda (id)
                     (let ((s (session-of id)))
