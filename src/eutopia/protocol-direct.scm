@@ -600,6 +600,32 @@ as its attribute and a `<result>` or `<error>` child."
       (cons 'error (list (list 'code "internal")
                          (list 'message (format #f "~a: ~a" key args)))))))
 
+(define (serving-method-blocks? name)
+  "Whether METHOD can wait on work that is not its own.
+
+   `session-prompt` runs a turn, and a turn may wait on an approval or a question; it is the
+   one method a connection must not read behind. Every other method answers from state it can
+   read now, and a connection that runs them in order sees the order it sent: a client that
+   sets a config field and then describes the config is answered the new value, not whichever
+   thread finished first. `session-cancel` is not blocking either, and must not be: it is
+   what ends a waiting turn."
+  (string=? name "session-prompt"))
+
+(define (serving-write-reply! serving out name id reply)
+  "Write one reply document: NAME's element, ID as its only attribute, the reply's single
+   child. Every write goes through the serving's lock (protocol.md §Transport: one writer
+   per connection)."
+  (serving-write!
+   serving
+   (lambda ()
+     (display
+      (sxml->text
+       (list (string->symbol name)
+             (list '@ (list 'id (or id "")) (list 'xmlns *namespace*))
+             reply))
+      out)
+     (force-output out))))
+
 (define* (direct-serve serving #:optional (in (current-input-port)) (out (current-output-port)))
   "Serve one direct connection until its input ends. One message is one XML document; a
 document carrying an id and a result child is a client's answer to a server request."
@@ -689,22 +715,25 @@ document carrying an id and a result child is a client's answer to a server requ
             ;; work may block (a prompt waiting on an approval), so it runs on its own
             ;; thread and the reading loop goes straight back to the port. The reply is
             ;; written under the serving's write lock (one writer per connection).
-            (let ((th (call-with-new-thread
-                       (lambda ()
-                         (let* ((reply (direct-reply serving name children id))
-                                (element (list (car reply) (cdr reply))))
-                           (serving-write!
-                            serving
-                            (lambda ()
-                              (display
-                               (sxml->text
-                                (list (string->symbol name)
-                                      (list '@ (list 'id (or id "")) (list 'xmlns *namespace*))
-                                      element))
-                               out)
-                              (force-output out))))))))
-              (set! workers (cons th workers))))))
-        (loop))))))
+            ;;
+            ;; A method that answers from state it can read now is answered here, in the
+            ;; order the client sent it: §Transport "a client that sends a second prompt
+            ;; while the first is running has it answered in its turn", and the same holds
+            ;; for every pair of calls a client relies on. Only a blocking method takes a
+            ;; thread.
+            (if (serving-method-blocks? name)
+                (let ((th (call-with-new-thread
+                           (lambda ()
+                             (serving-write-reply!
+                              serving out name id
+                              (let ((reply (direct-reply serving name children id)))
+                                (list (car reply) (cdr reply))))))))
+                  (set! workers (cons th workers)))
+                (serving-write-reply!
+                 serving out name id
+                 (let ((reply (direct-reply serving name children id)))
+                   (list (car reply) (cdr reply)))))))
+        (loop)))))))
   #t)
 ;;; ---------------------------------------------------------------------------
 ;;; The component
