@@ -8,7 +8,6 @@ bundle that makes one deployment reachable.
 | `eutopia-protocol-host` | [Protocol host](reference/protocol-host.md) |
 | `eutopia-protocol-acp` | [ACP](reference/acp.md) |
 | `eutopia-protocol-a2a` | [A2A](reference/a2a.md) |
-| `eutopia-acp-app` | [ACP app](reference/acp-app.md) |
 
 **Control and data are separate paths.** The host carries create, resume, prompt, cancel and the
 mapping that makes them addressable; tokens, events and projections reach the caller through the
@@ -31,7 +30,6 @@ they speak different protocols rather than competing for the same one.
 | `eutopia-protocol-host` | [协议宿主](reference/protocol-host.zh.md) |
 | `eutopia-protocol-acp` | [ACP](reference/acp.zh.md) |
 | `eutopia-protocol-a2a` | [A2A](reference/a2a.zh.md) |
-| `eutopia-acp-app` | [ACP 应用](reference/acp-app.zh.md) |
 
 **控制与数据是分开的路径。** 宿主承载创建、恢复、提示、取消，以及使它们可寻址的映射；令牌、
 事件与投影通过会话自己的表面抵达调用者。正是这个划分使一个界面客户端不是适配器。

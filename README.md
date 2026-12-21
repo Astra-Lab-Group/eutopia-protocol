@@ -14,7 +14,6 @@ bundle that makes one deployment reachable.
 | `eutopia-protocol-host` | The control-plane operations, the mapping, and the adapter contract |
 | `eutopia-protocol-acp` | The Agent Client Protocol adapter |
 | `eutopia-protocol-a2a` | The Agent-to-Agent protocol adapter |
-| `eutopia-acp-app` | The bundle that makes a deployment reachable over ACP |
 
 **Control and data are separate paths.** The host carries create, resume, prompt, cancel and the
 mapping that makes them addressable; tokens, events and projections reach the caller through the
@@ -30,7 +29,6 @@ they speak different protocols rather than competing for the same one.
 | [Protocol host](docs/reference/protocol-host.md) | The operations, the mapping, and what an adapter implements |
 | [ACP](docs/reference/acp.md) | How a client drives a session, and what the adapter supplies |
 | [A2A](docs/reference/a2a.md) | How another agent reaches this one, and what the adapter supplies |
-| [ACP app](docs/reference/acp-app.md) | The bundle that makes one deployment reachable |
 | [Session ownership](docs/reference/session-ownership.md) | Who may observe and who may write when several connections are attached |
 | [Input modes](docs/reference/input-modes.md) | What a message does once admitted: queue, steer, interrupt, inject |
 
@@ -64,7 +62,6 @@ AGPL-3.0-or-later. See [LICENSE](LICENSE).
 | `eutopia-protocol-host` | 控制面的操作、映射，以及适配器契约 |
 | `eutopia-protocol-acp` | 智能体客户端协议适配器 |
 | `eutopia-protocol-a2a` | 智能体到智能体协议适配器 |
-| `eutopia-acp-app` | 使一个部署经由 ACP 可被抵达的组合包 |
 
 **控制与数据是分开的路径。** 宿主承载创建、恢复、提示、取消，以及使它们可寻址的映射；令牌、
 事件与投影通过会话自己的表面抵达调用者。正是这个划分使一个界面客户端不是适配器。
@@ -79,7 +76,6 @@ AGPL-3.0-or-later. See [LICENSE](LICENSE).
 | [协议宿主](docs/reference/protocol-host.zh.md) | 那些操作、映射，以及适配器实现什么 |
 | [ACP](docs/reference/acp.zh.md) | 一个客户端如何驱动一个会话，以及适配器提供什么 |
 | [A2A](docs/reference/a2a.zh.md) | 另一个智能体如何抵达这一个，以及适配器提供什么 |
-| [ACP 应用](docs/reference/acp-app.zh.md) | 使一个部署可被抵达的组合包 |
 | [会话归属](docs/reference/session-ownership.zh.md) | 多个连接附着时，谁能观察、谁能写 |
 | [输入模式](docs/reference/input-modes.zh.md) | 消息被准入之后做什么：queue、steer、interrupt、inject |
 

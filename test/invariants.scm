@@ -18,8 +18,7 @@
 (use-modules (eutopia protocol-host)
              (eutopia protocol-acp)
              (eutopia protocol-a2a)
-             (eutopia protocol-direct)
-             (eutopia acp-app))
+             (eutopia protocol-direct))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Harness
@@ -67,6 +66,60 @@
 
 (define (fresh-host)
   (make-protocol-host #:backend (make-test-session-backend)))
+
+;;; A session source (the shape boot-sessions answers: open/prompt/live?/close) as a host
+;;; backend, and ACP served over it. This is what the deployment does when it reaches a
+;;; sessions source over ACP; it lives here so a test can drive a fake source without a
+;;; module for it. (The former `eutopia-acp-app` bundle carried this; the bundle was not a
+;;; component and nothing named it, so it is gone — the pieces are the host and the
+;;; adapter, which both remain.)
+(define (make-source-backend sessions)
+  (let ((open (cdr (assq 'open sessions)))
+        (prompt (cdr (assq 'prompt sessions)))
+        (live (cdr (assq 'live? sessions)))
+        (close (cdr (assq 'close sessions)))
+        (cells '()))
+    (define (fresh-id)
+      (let* ((day (strftime "%Y%m%d" (gmtime (current-time))))
+             (hex "0123456789abcdef"))
+        (string->symbol
+         (let loop ((n 16) (acc '()))
+           (if (zero? n)
+               (string-append day "_" (list->string acc))
+               (loop (- n 1) (cons (string-ref hex (random 16)) acc)))))))
+    (define (forget id)
+      (set! cells (filter (lambda (e) (not (eq? (car e) id))) cells)))
+    (list
+     (cons 'open (lambda (selection)
+                   (let ((id (fresh-id)))
+                     (set! cells (cons (cons id (open)) cells))
+                     id)))
+     (cons 'live? (lambda (id)
+                    (let ((entry (assq id cells)))
+                      (and entry (live (cdr entry)) #t))))
+     (cons 'prompt
+           (lambda (id text options)
+             (let ((entry (assq id cells)))
+               (cond ((not entry) 'closed)
+                     ((not (live (cdr entry))) 'closed)
+                     (else
+                      (let ((answer (prompt (cdr entry) text)))
+                        (if (and (pair? answer) (eq? (car answer) 'failed)) 'failed 'done)))))))
+     (cons 'cancel (lambda (id) 'unchanged))
+     (cons 'close (lambda (id)
+                    (let ((entry (assq id cells)))
+                      (when entry (close (cdr entry)) (forget id)))
+                    'closed))
+     (cons 'delete (lambda (id) (forget id) #t))
+     (cons 'select-model (lambda (id provider model reasoning) #f)))))
+
+(define* (acp-serve-sessions sessions #:key (in (current-input-port)) (out (current-output-port))
+                             (bind-events #f))
+  "Serve one ACP connection over the session source SESSIONS: a host over a backend built
+   from it, and the ACP adapter over that host."
+  (let* ((host (make-protocol-host #:backend (make-source-backend sessions)))
+         (serve (lambda () (acp-serve (make-acp-adapter host) in out))))
+    (if bind-events (bind-events serve) (serve))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Invariant 1 — The host owns one durable mapping.
@@ -317,48 +370,6 @@
            #t))))
 
 ;;; ---------------------------------------------------------------------------
-;;; Invariant 18 — The bundle contains what it says.
-;;;
-;;; acp-app.md §What the bundle is: "The protocol host, the ACP adapter, the access
-;;; row, the surface rows an ACP client needs."
-;;; ---------------------------------------------------------------------------
-
-(check-that "the bundle declares the host, the adapter, the access row and the surface"
-  (let ((rows (bundle-rows (acp-app-bundle))))
-    (and (memq 'protocol-host rows)
-         (memq 'protocol-acp rows)
-         (memq 'access rows)
-         (memq 'surface rows)
-         #t)))
-
-;;; ---------------------------------------------------------------------------
-;;; Invariant 19 — A bundle is not a role.
-;;;
-;;; acp-app.md §What the bundle is: "Which role the deployment holds… is a property of
-;;; its own identity, not of the bundle it was assembled from."
-;;; ---------------------------------------------------------------------------
-
-(check-that "the same bundle serves deployments with different roles"
-  (let* ((bundle (acp-app-bundle))
-         (one (make-instance #:bundle bundle #:role 'orchestrator))
-         (two (make-instance #:bundle bundle #:role 'executor)))
-    (and (eq? (instance-role one) 'orchestrator)
-         (eq? (instance-role two) 'executor)
-         (eq? (instance-bundle one) (instance-bundle two)))))
-
-;;; ---------------------------------------------------------------------------
-;;; Invariant 20 — The access row ships with the bundle.
-;;;
-;;; acp-app.md §What this bundle guarantees: "A reachable deployment answers the
-;;; question of who may reach it."
-;;; ---------------------------------------------------------------------------
-
-(check-that "the bundle cannot be assembled without an access row"
-  (catch #t
-    (lambda () (assemble-bundle! (bundle-without (acp-app-bundle) 'access)) #f)
-    (lambda _ #t)))
-
-;;; ---------------------------------------------------------------------------
 
 ;;; ---------------------------------------------------------------------------
 ;;; The first acceptance, at the protocol level: an ACP client opens a session, sends a prompt,
@@ -378,7 +389,7 @@
                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/start\",\"params\":[\"client-key\"]}\n"
                "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/prompt\",\"params\":[\"client-key\",\"probe-task\"]}\n"
                "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/close\",\"params\":[\"client-key\"]}\n"))))
-    (acp-app-serve sessions #:in in #:out out)
+    (acp-serve-sessions sessions #:in in #:out out)
     (let ((text (get-output-string out)))
       (and (string-contains text "\"id\":1")
            (string-contains text "\"id\":2")
@@ -402,7 +413,7 @@
                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/start\",\"params\":[\"k\"]}\n"
                "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/prompt\",\"params\":[\"k\",\"first\"]}\n"
                "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/prompt\",\"params\":[\"k\",\"second\"]}\n"))))
-    (acp-app-serve sessions #:in in #:out out)
+    (acp-serve-sessions sessions #:in in #:out out)
     (let ((text (get-output-string out)))
       (and (equal? (reverse tasks) '("first" "second"))
            (not (string-contains text "\"error\""))
@@ -429,7 +440,7 @@
               (string-append
                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/start\",\"params\":[\"k\"]}\n"
                "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/prompt\",\"params\":[\"k\",\"task\"]}\n"))))
-    (acp-app-serve sessions #:in in #:out out
+    (acp-serve-sessions sessions #:in in #:out out
                    #:bind-events (lambda (thunk)
                                    (set! notify (acp-notifier out))
                                    (thunk)))
