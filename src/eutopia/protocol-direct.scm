@@ -649,6 +649,35 @@ A notification carries no id: the client does not reply to one."
   "What this harness says it can do, in its hello."
   '("streaming" "tool-calls" "approval" "questions" "cancel"))
 
+;;; protocol.md §Handshake: a hello carries the program versions of each side, so a surface
+;;; can tell the reader what it reached. The wire version governs compatibility; these are
+;;; the program's statement about itself, and a difference is reported, never refused.
+;;;
+;;; The values are the build's to supply, not this source tree's to hard-code: a packaged
+;;; tree is built with them, and a source tree that was not says so. `EUTOPIA_RELEASE` is the
+;;; release and tag the build came from; `EUTOPIA_COMMIT` is the commit behind it, which a
+;;; build that is not the official release needs so a reader can name what they are running.
+;;; A value nothing supplied is absent from the hello — the surface shows that this build did
+;;; not say, which is a different fact from a version that is empty.
+(define (build-environment name)
+  (let ((value (getenv name)))
+    (and value (not (string=? value "")) value)))
+
+(define (server-versions)
+  "What this build states about itself, as the hello's `versions` element."
+  (let* ((release (build-environment "EUTOPIA_RELEASE"))
+         (commit (build-environment "EUTOPIA_COMMIT"))
+         (dirty (build-environment "EUTOPIA_DIRTY"))
+         (fields (append (if release (list (list 'release release)) '())
+                         (if commit (list (list 'commit commit)) '())
+                         ;; `dirty: true` on a build from a modified tree — the same fact DSH
+                         ;; records in an artifact manifest, and the reason a build is not
+                         ;; tagged as a release. The wire writes a scalar as text, so it is
+                         ;; stated as the string the document names rather than as a Scheme
+                         ;; boolean: a #t in SXML would be written as an empty element.
+                         (if dirty (list (list 'dirty dirty)) '()))))
+    (and (pair? fields) (cons 'versions fields))))
+
 (define (direct-hello-reply serving children)
   "The server's own hello: the same shape the client sent, the harness's own kind and set.
    An empty capability intersection is refused, so a client that shares nothing gets no
@@ -656,13 +685,15 @@ A notification carries no id: the client does not reply to one."
   (let* ((kind "harness")
          (caps (server-capabilities))
          (client-caps (list-item-values children 'capabilities))
+         (versions (server-versions))
          (common (filter (lambda (c) (member c client-caps)) caps)))
     (if (null? common)
         (cons 'error (list (list 'code "failed-precondition")
                            (list 'message "no capability in common")))
-        (list (list 'protocol *protocol-version*)
-              (list 'kind kind)
-              (cons 'capabilities (map (lambda (c) (list 'item c)) common))))))
+        (append (list (list 'protocol *protocol-version*)
+                      (list 'kind kind))
+                (if versions (list versions) '())
+                (list (cons 'capabilities (map (lambda (c) (list 'item c)) common)))))))
 
 (define (admission-error code)
   (cons 'error (list (list 'code code) (list 'message code))))

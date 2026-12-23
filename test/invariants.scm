@@ -1016,6 +1016,40 @@
            #t))))
 
 
+;; protocol.md §Handshake: a hello carries the program version of the build behind it, and a
+;; field no build supplied is absent — a surface shows the peer did not say, never a version
+;; nobody claimed.
+(define (hello-text)
+  "The text one connection writes when it sends only a hello."
+  (let* ((out (open-output-string))
+         (in (open-input-string
+              (string-append
+               "<hello id=\"20261219_a3f19c2b7c4d8e9f\">"
+               "<protocol>0.0.1</protocol><kind>ui-server</kind>"
+               "<capabilities><item>streaming</item></capabilities></hello>")))
+         (h (fresh-host))
+         (serving (direct-serving-of h in out)))
+    (direct-serve serving in out)
+    (get-output-string out)))
+
+(check-that "a hello states the build's version when the build supplied one"
+  (let ()
+    (setenv "EUTOPIA_RELEASE" "0.6.0")
+    (setenv "EUTOPIA_COMMIT" "a01e030")
+    (setenv "EUTOPIA_DIRTY" "true")
+    (let ((text (hello-text)))
+      (and (if (string-contains text "<release>0.6.0</release>") #t #f)
+           (if (string-contains text "<commit>a01e030</commit>") #t #f)
+           (if (string-contains text "<dirty>true</dirty>") #t #f)))))
+
+(check-that "a hello says nothing about a build that supplied no version"
+  (let ()
+    (for-each unsetenv '("EUTOPIA_RELEASE" "EUTOPIA_COMMIT" "EUTOPIA_DIRTY"))
+    (let ((text (hello-text)))
+      ;; No versions element at all: the absence is the statement, not an empty value.
+      (and (if (string-contains text "<versions>") #f #t)
+           (if (string-contains text "<capabilities>") #t #f)))))
+
 ;; protocol.md §Attachments: an attachment travels as chunks on the same stream, base64; a
 ;; message carries a reference, not bytes. A fake attachment service stands in here.
 (define (fake-attachment-service)
