@@ -89,8 +89,8 @@
          ;; the reason in `data`, not on a sentence. The code is `aborted`.
          (list (list 'reason "session-not-owned")
                (list 'session (symbol->string (host-claim-refusal-session value)))
-               (list 'holder (symbol->string (host-claim-refusal-holder value)))
-               (list 'since (host-claim-refusal-since value))
+               (list 'holder (format #f "~a" (host-claim-refusal-holder value)))
+               (list 'since (wire-value (host-claim-refusal-since value)))
                (list 'message (host-claim-refusal-message value))))
         ((and (pair? value) (not (list? value)))
          (list (list (wire-value (car value)) (wire-value (cdr value)))))
@@ -148,7 +148,7 @@
 ;;; record.
 
 (define-record-type <serving>
-  (make-direct-serving host in out id attachments message-id write-lock)
+  (make-direct-serving host in out id attachments message-id write-lock reqids-lock)
   direct-serving?
   (host serving-host)
   (attachments serving-attachments)
@@ -168,13 +168,18 @@
   ;; the same stream, in the order produced, and two threads writing would interleave
   ;; partial documents. A method runs on its own thread now, so every write takes this.
   (write-lock serving-write-lock)
-  (reqids serving-reqids0 set-serving-reqids!))        ; wire-id -> host-id for our requests
+  (reqids serving-reqids0 set-serving-reqids!)
+  (disconnected serving-disconnected? set-serving-disconnected!)
+  (login serving-login set-serving-login!)
+  (authorise serving-authorise set-serving-authorise!)
+  (reqids-lock serving-reqids-lock))
 
 (define (serving-greeted? serving) (and (serving-greeted0 serving) #t))
 
 (define (serving-write! serving thunk)
-  "Run THUNK (one complete document on the serving's out port) under the write lock."
-  (with-mutex (serving-write-lock serving) (thunk)))
+  "Run THUNK under the recursive write lock."
+  (with-mutex (serving-write-lock serving)
+    (unless (serving-disconnected? serving) (thunk))))
 
 (define (serving-message-id-for! serving event)
   "The message id a text delta EVENT belongs to: the message it is already streaming, or a
@@ -199,7 +204,7 @@
 
 (define (next-seq! serving session-id)
   (let* ((table (seq-table serving))
-         (p (assq session-id table))
+         (p (assoc session-id table))
          (n (and p (cdr p))))
     (if n
         (begin (set-cdr! p (+ n 1)) (+ n 1))
@@ -266,6 +271,28 @@
     (cond ((not p) default)
           ((and (pair? (cdr p)) (null? (cddr p))) (cadr p))
           (else (cdr p)))))
+
+(define (element-value element)
+  (if (and (pair? (cdr element)) (null? (cddr element)))
+      (cadr element)
+      (cdr element)))
+
+(define (attachment-ref-values params)
+  "Decode `<attachments><item>...</item></attachments>` into ordinary reference alists.
+   `param` intentionally unwraps a single child, so normalise the one-item and many-item
+   shapes here before the host receives them."
+  (let ((raw (param params "attachments" #f)))
+    (cond
+     ((not raw) '())
+     ((and (pair? raw) (eq? (car raw) 'item))
+      (list (map (lambda (field) (cons (car field) (element-value field))) (cdr raw))))
+     ((list? raw)
+      (map (lambda (item)
+             (if (and (pair? item) (eq? (car item) 'item))
+                 (map (lambda (field) (cons (car field) (element-value field))) (cdr item))
+                 item))
+           raw))
+     (else '()))))
 
 (define (lookup host protocol external)
   "The session for an external key: the host's mapping, or `ensure-session` to create it."
@@ -349,8 +376,7 @@ name, kebab-case: `session-prompt` for a method the document names `session/prom
                         (ensure-session host 'protocol key)
                         (new-session host 'protocol)))
            (sid (session-id-value session)))
-      (host-attach! host sid (list (serving-id serving) (serving-out serving)))
-      (set-serving-attached! serving (cons sid (serving-attached serving)))
+      (attach-direct! serving sid)
       (wire session)))
    ((string=? method "session-attach")
     (let* ((session (sid params))
@@ -359,10 +385,17 @@ name, kebab-case: `session-prompt` for a method the document names `session/prom
            (order (param params "order" 'latest)))
       ;; Attaching subscribes this connection and answers one page of the projected history
       ;; with the boundary seq (protocol.md §Attach and history).
-      (host-attach! host (session-id-value session) (list (serving-id serving)
-                                                         (serving-out serving)))
-      (set-serving-attached! serving (cons (session-id-value session) (serving-attached serving)))
-      (wire (history host session cursor limit order))))
+      (serving-write! serving
+        (lambda ()
+          (attach-direct! serving (session-id-value session))
+          (let* ((page (history host session cursor limit order))
+                 (boundary (assq-ref page 'seq))
+                 (key (symbol->string (session-id-value session)))
+                 (row (assoc key (seq-table serving))))
+            (when (number? boundary)
+              (if row (set-cdr! row (max boundary (cdr row)))
+                  (set-serving-seq! serving (acons key boundary (seq-table serving)))))
+            (wire page))))))
    ((string=? method "session-history")
     (wire (history host (sid params) (param params "cursor" #f)
                    (param params "limit" 100) (param params "order" 'latest))))
@@ -370,9 +403,12 @@ name, kebab-case: `session-prompt` for a method the document names `session/prom
     (let* ((session (sid params))
            (text (param params "text" ""))
            (mode (param params "mode" #f))
-           (options (if mode (list (cons 'holder (serving-id serving))
-                                   (cons 'mode (if (string? mode) (string->symbol mode) mode)))
-                        (list (cons 'holder (serving-id serving))))))
+           (attachments (attachment-ref-values params))
+           (options (append (list (cons 'holder (serving-id serving)))
+                            (if mode
+                                (list (cons 'mode (if (string? mode) (string->symbol mode) mode)))
+                                '())
+                            (if (pair? attachments) (list (cons 'attachments attachments)) '()))))
       (wire (prompt host session text options))))
    ((string=? method "session-cancel")
     (wire (cancel host (sid params) (list (cons 'holder (serving-id serving))))))
@@ -405,7 +441,7 @@ name, kebab-case: `session-prompt` for a method the document names `session/prom
       (unless att (error "protocol-direct: this deployment has no attachment service"))
       (wire ((service-ref att 'upload-open)
              (list 'media-type (string->symbol (param params "media-type" "text/plain")))
-             (list 'bytes (param params "bytes" 0))))))
+             (list 'bytes (or (string->number (param params "bytes" "0")) 0))))))
    ((string=? method "attachment-chunk")
     (let ((att (serving-attachments serving)))
       (unless att (error "protocol-direct: this deployment has no attachment service"))
@@ -426,9 +462,15 @@ name, kebab-case: `session-prompt` for a method the document names `session/prom
    ((string=? method "attachment-commit")
     (let ((att (serving-attachments serving)))
       (unless att (error "protocol-direct: this deployment has no attachment service"))
-      (wire ((service-ref att 'upload-commit)
-             (list 'upload-id (param params "upload-id" #f))
-             (list 'digest (param params "digest" #f))))))
+      (let ((result ((service-ref att 'upload-commit)
+                     (list 'upload-id (param params "upload-id" #f))
+                     (list 'digest (param params "digest" #f)))))
+        ;; The storage service tags a committed reference as
+        ;; `(attachment-ref (id ...) ...)`; the wire exposes the reference object,
+        ;; not a heterogeneous array whose first item is the tag.
+        (wire (if (and (pair? result) (eq? (car result) 'attachment-ref))
+                  (cdr result)
+                  result)))))
    ((string=? method "attachment-get")
     (let* ((att (serving-attachments serving))
            (id (param params "id" #f))
@@ -454,6 +496,12 @@ name, kebab-case: `session-prompt` for a method the document names `session/prom
 ;;; request frame this reader sees carrying an id and no method settles a pending request and
 ;;; is not dispatched as a method (session-ownership.md).
 
+(define (attach-direct! serving sid)
+  (unless (member sid (serving-attached serving))
+    (host-attach! (serving-host serving) sid
+                  (list (serving-id serving) (serving-out serving) serving direct-settled!))
+    (set-serving-attached! serving (cons sid (serving-attached serving)))))
+
 (define connection-counter 0)
 (define (fresh-holder)
   "A fresh holder name for one served connection."
@@ -461,19 +509,28 @@ name, kebab-case: `session-prompt` for a method the document names `session/prom
   (string-append "direct-" (number->string connection-counter)))
 
 
+(define (connection-serving connection)
+  (and (list? connection) (>= (length connection) 3)
+       (direct-serving? (caddr connection)) (caddr connection)))
+
 (define (direct-write-request serving hid kind payload connection)
   "The XML document of one `session-request`, written to CONNECTION's output.
    The id on the wire is a protocol id; HID (the host's own id) is what an answer is
    settled against, so the two are remembered against each other on the serving."
-  (let* ((wid (new-id))
+  (let* ((serving (or (connection-serving connection) serving))
+         (wid (new-id))
          (out (cadr connection)))
-    (set-serving-reqids! serving (cons (cons wid hid) (or (serving-reqids0 serving) '())))
     (serving-write!
      serving
      (lambda ()
+       (with-mutex (serving-reqids-lock serving)
+         (set-serving-reqids! serving (acons wid hid (or (serving-reqids0 serving) '()))))
        (display
         (sxml->text
          `(session-request (@ (id ,wid) (xmlns ,*namespace*))
+                           ,@(if (current-turn-session)
+                                 (list (list 'session (wire (current-turn-session))))
+                                 '())
                            (kind ,(symbol->string kind))
                            ;; the payload is host data (an alist); wire turns it into SXML
                            ;; elements. host-wire-payload answers an alist of dotted pairs,
@@ -482,21 +539,37 @@ name, kebab-case: `session-prompt` for a method the document names `session/prom
         out)
        (force-output out)))))
 
+(define (direct-settled! conn hid sid)
+  (let ((s (connection-serving conn)))
+    (when s
+      (serving-write! s
+        (lambda ()
+          (with-mutex (serving-reqids-lock s)
+            (let* ((ids (or (serving-reqids0 s) '()))
+                   (row (find (lambda (x) (equal? hid (cdr x))) ids)))
+              (when row
+                (set-serving-reqids! s (delq row ids))
+              (display (sxml->text
+                        `(session-request-settled (@ (xmlns ,*namespace*))
+                                                  (session ,(wire sid))
+                                                  (request-id ,(car row))))
+                       (serving-out s))
+              (force-output (serving-out s))))))))))
+
 (define (direct-write-update serving session-id event)
   "One event as a `session-update` document on this connection's output, with `seq`.
    A text delta's `message-id` is shared by the pieces of the message it belongs to
    (protocol.md §Updates); a `done` event ends that message."
-  (let* ((n (next-seq! serving session-id))
+  (serving-write! serving
+   (lambda ()
+    (let* ((n (next-seq! serving session-id))
          (mid (serving-message-id-for! serving event))
          (frame (wire-update serving event mid))
          (frame (cons (list 'seq n)
                       (filter (lambda (p) (not (equal? (car p) 'seq))) frame))))
-    (serving-write!
-     serving
-     (lambda ()
        (display
         (sxml->text
-         `(session-update (@ (xmlns ,*namespace*)) ,@frame))
+         `(session-update (@ (xmlns ,*namespace*)) (session ,(wire session-id)) ,@frame))
         (serving-out serving))
        (force-output (serving-out serving))))))
 
@@ -515,7 +588,13 @@ name, kebab-case: `session-prompt` for a method the document names `session/prom
   "The writer a deployment's event sink calls for SESSION-ID: one session/update per event.
 A notification carries no id: the client does not reply to one."
   (lambda (event)
-    (direct-write-update serving session-id event)))
+    (let* ((sid (if (string? session-id) (string->symbol session-id) session-id))
+           (peers (filter-map connection-serving (host-attached (serving-host serving) sid))))
+      (for-each (lambda (peer)
+                  (catch 'system-error
+                    (lambda () (direct-write-update peer session-id event))
+                    (lambda _ #f)))
+                (if (null? peers) (list serving) peers)))))
 
 (define *protocol-version* "0.0.1")
 
@@ -585,20 +664,41 @@ A notification carries no id: the client does not reply to one."
               (list 'kind kind)
               (cons 'capabilities (map (lambda (c) (list 'item c)) common))))))
 
+(define (admission-error code)
+  (cons 'error (list (list 'code code) (list 'message code))))
+
 (define (direct-reply serving method params id)
   "The XML document answering one method call: the method's element with the request's id
 as its attribute and a `<result>` or `<error>` child."
-  (catch #t
+  (cond
+   ((string=? method "access-login")
+    (catch #t
+      (lambda ()
+        (let ((allow (and (serving-login serving) (not (serving-authorise serving))
+                          ((serving-login serving) (param params "username" #f)
+                                                   (param params "password" #f)))))
+          (if allow
+              (begin (set-serving-authorise! serving allow) (cons 'result "admitted"))
+              (admission-error "unauthenticated"))))
+      (lambda _ (admission-error "unauthenticated"))))
+   ((and (serving-login serving) (not (serving-authorise serving)))
+    (admission-error "unauthenticated"))
+   ((and (serving-login serving) (string=? method "config-set")
+         (not ((serving-authorise serving) (param params "component" #f)
+                                           (param params "field" #f))))
+    (admission-error "permission-denied"))
+   (else
+    (catch #t
     (lambda ()
       (let ((value (direct-dispatch serving method (or params '()))))
         (if (and (pair? value) (assq 'reason value))
             (cons 'error (list (list 'code "aborted")
-                               (list 'message (cdr (assq 'message value)))
+                               (list 'message (cadr (assq 'message value)))
                                (list 'data value)))
             (cons 'result value))))
     (lambda (key . args)
       (cons 'error (list (list 'code "internal")
-                         (list 'message (format #f "~a: ~a" key args)))))))
+                         (list 'message (format #f "~a: ~a" key args)))))))))
 
 (define (serving-method-blocks? name)
   "Whether METHOD can wait on work that is not its own.
@@ -634,14 +734,23 @@ document carrying an id and a result child is a client's answer to a server requ
       (let ((doc (catch #t (lambda () (read-document in)) (lambda (key . args) #f))))
         (cond
          ((eof-object? doc)
+          ;; A socket peer is gone; a finite stdio input still has a live output.
+          (when (eq? in out)
+            (with-mutex (serving-write-lock serving)
+              (set-serving-disconnected! serving #t)))
           ;; A connection that ended is no longer attached to anything. Let the methods
           ;; already running finish and write their replies before this returns: a
           ;; synchronous caller (a test, a launcher) reads the port afterwards.
-          (for-each (lambda (th) (catch #t (lambda () (join-thread th)) (lambda (k . a) #f)))
-                    workers)
           (for-each (lambda (session-id)
                       (host-detach! (serving-host serving) session-id (serving-id serving)))
-                    (serving-attached serving)))
+                    (serving-attached serving))
+          ;; host-detach! has already marked this connection as disconnected for every
+          ;; pending request on the attached sessions. The wire-id map is only for answers
+          ;; and settled notifications; discard it without settling a second time.
+          (with-mutex (serving-reqids-lock serving)
+            (set-serving-reqids! serving '()))
+          (for-each (lambda (th) (catch #t (lambda () (join-thread th)) (lambda (k . a) #f)))
+                    workers))
          ((not doc)
           ;; Not a document: the parser did not consume it. Drop a line so the loop advances.
           (read-line in)
@@ -668,13 +777,10 @@ document carrying an id and a result child is a client's answer to a server requ
             (force-output out))
            ;; An answer settles a pending request; it is not dispatched as a method.
            ((and id answer)
-            (let* ((rid (assoc id (or (serving-reqids0 serving) '())))
-                   (hid (if rid (cdr rid) id)))
-              (host-settle! (serving-host serving) hid (cadr answer))
-              (when rid
-                (set-serving-reqids! serving
-                                     (remove (lambda (p) (equal? (car p) id))
-                                             (serving-reqids0 serving))))))
+            ;; Only a wire id sent to this connection may settle the request.
+            (let ((rid (with-mutex (serving-reqids-lock serving)
+                         (assoc id (or (serving-reqids0 serving) '())))))
+              (when rid (host-settle! (serving-host serving) (cdr rid) (cadr answer)))))
            ;; hello: the first message on a connection; answered with the server's own, and
            ;; accepted again at any time to renegotiate.
            ((string=? name "hello")
@@ -739,13 +845,67 @@ document carrying an id and a result child is a client's answer to a server requ
 ;;; The component
 ;;; ---------------------------------------------------------------------------
 
+;; A private listener belongs to the harness, not to any one tab. The parent
+;; pipe carries the ready path and is closed when the launcher goes away.
+(define (serve-local host attachments in out access home run-client)
+  (let* ((users ((service-ref access 'load) home))
+         (admit (service-ref access 'admit))
+         (outcome (service-ref access 'outcome))
+         (can-set? (service-ref access 'can-set?))
+         (base (or (getenv "XDG_RUNTIME_DIR") (getenv "TMPDIR") "/tmp"))
+         (dir (mkdtemp (string-append base "/eu.XXXXXX")))
+         (path (string-append dir "/wire"))
+         (listener (socket AF_UNIX SOCK_STREAM 0)))
+    (dynamic-wind
+      (lambda () #t)
+      (lambda ()
+        ;; A peer can disappear between a readiness check and the write.
+        ;; Report EPIPE to that worker instead of killing every session.
+        (sigaction SIGPIPE SIG_IGN)
+        (chmod dir #o700)
+        (fcntl listener F_SETFD FD_CLOEXEC)
+        (bind listener AF_UNIX path)
+        (chmod path #o600)
+        (listen listener 32)
+        (write path out) (newline out) (force-output out)
+        (let loop ()
+          (let ((ready (car (select (list listener in) '() '()))))
+            (unless (memq in ready)
+              (let* ((port (car (accept listener)))
+                     (client (make-direct-serving host port port (fresh-holder)
+                                                  attachments #f (make-mutex) (make-mutex))))
+                (fcntl port F_SETFD FD_CLOEXEC)
+                (set-serving-login! client
+                  (lambda (username password)
+                    (let ((decision (admit users `((username . ,username)
+                                                   (password . ,password)))))
+                      (and (eq? (outcome decision) 'admitted)
+                           (lambda (component field) (can-set? decision component field))))))
+                (call-with-new-thread
+                 (lambda ()
+                   (dynamic-wind
+                     (lambda () #t)
+                     (lambda ()
+                       (if run-client
+                           (run-client (lambda (sid) (direct-notifier client sid))
+                                       (lambda () (direct-serve client port port)))
+                           (direct-serve client port port)))
+                     (lambda () (close-port port))))))
+              (loop)))))
+      (lambda ()
+        (close-port listener)
+        (when (file-exists? path) (delete-file path))
+        (rmdir dir)))))
+
 (define* (protocol-direct-service host in out #:optional attachments)
   "What a consumer of this component may call: the serving over HOST on a connection.
    ATTACHMENTS is the eutopia-attachment service, when the deployment has one."
-  (let ((serving (make-direct-serving host in out (fresh-holder) attachments #f (make-mutex))))
+  (let ((serving (make-direct-serving host in out (fresh-holder) attachments #f (make-mutex) (make-mutex))))
     (list 'service
           (cons 'serving serving)
           (cons 'serve (lambda () (direct-serve serving in out)))
+          (cons 'serve-local (lambda (access home runner)
+                               (serve-local host attachments in out access home runner)))
           (cons 'write-update (lambda (session-id event)
                                 (direct-write-update serving session-id event)))
           (cons 'notifier (lambda (session-id) (direct-notifier serving session-id)))

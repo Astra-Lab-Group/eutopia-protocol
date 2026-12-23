@@ -669,6 +669,21 @@
                   (eq? (await-result rq 200) #f))))))
 
 ;;; A connection that declines does not win; the next attached connection that answers does.
+(check-that "a disconnected recipient settles a pending request"
+  (let* ((hub (fresh-host))
+         (a (open-output-string))
+         (b (open-output-string)))
+    (host-attach! hub 'session-disconnect (list 'a a))
+    (host-attach! hub 'session-disconnect (list 'b b))
+    (let* ((rq (request-in-thread hub 'session-disconnect 'approval '((kind . approval))))
+           (id-a (wait-for-id a 200))
+           (id-b (wait-for-id b 200)))
+      (and id-a id-b
+           (begin
+             (host-detach! hub 'session-disconnect 'a)
+             (settle-later hub b #f)
+             (eq? (await-result rq 200) #f))))))
+
 (check-that "a declining connection does not settle the request"
   (let* ((hub (fresh-host))
          (a (open-output-string))
@@ -1033,7 +1048,7 @@
                "</attachment-commit>")))
          (h (fresh-host))
          (serving (direct-serve (make-direct-serving h in out "test-conn"
-                                                     (fake-attachment-service) #f (make-mutex))
+                                                     (fake-attachment-service) #f (make-mutex) (make-mutex))
                                 in out)))
     (let ((text (get-output-string out)))
       (and (if (string-contains text "<upload-id>up-1</upload-id>") #t #f)

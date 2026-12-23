@@ -207,8 +207,10 @@
   (next-id connections-next-id set-connections-next-id!))
 
 (define-record-type <pending>
-  (%make-pending mutex condvar answer remaining)
+  (%make-pending mutex condvar answer remaining session recipients)
   pending?
+  (session pending-session)
+  (recipients pending-recipients)
   (mutex pending-mutex)
   (condvar pending-condvar)
   (answer pending-answer set-pending-answer!)
@@ -220,16 +222,31 @@
 
 (define (connections-attach! c session-id connection)
   "Register CONNECTION (a pair whose car is its id, its cdr the writer) on SESSION-ID."
-  (hash-set! (connections-table c) session-id
-             (cons connection (or (hash-ref (connections-table c) session-id) '()))))
+  ;; Opening already attaches the writer. A subsequent history attach must
+  ;; not give the same connection a second vote on each human request.
+  (let ((others (remove (lambda (old) (equal? (car old) (car connection)))
+                        (connections-attached c session-id))))
+    (hash-set! (connections-table c) session-id (cons connection others))))
 
 (define (connections-detach! c session-id connection-id)
-  "A connection that ended is no longer attached."
-  (let ((now (remove (lambda (x) (eq? (car x) connection-id))
+  "A connection that ended is no longer attached. Any pending request that named it as a
+   recipient counts that recipient as disconnected, so the request cannot wait forever for a
+   connection that has gone away."
+  (let ((now (remove (lambda (x) (equal? (car x) connection-id))
                      (or (hash-ref (connections-table c) session-id) '()))))
     (if (null? now)
         (hash-remove! (connections-table c) session-id)
-        (hash-set! (connections-table c) session-id now))))
+        (hash-set! (connections-table c) session-id now))
+    (for-each
+     (lambda (row)
+       (let ((id (car row)) (p (cdr row)))
+         (when (and (equal? (pending-session p) session-id)
+                    (find (lambda (recipient)
+                            (equal? (car recipient) connection-id))
+                          (pending-recipients p)))
+           (connections-settle! c id #f))))
+     (hash-map->list (lambda (id p) (cons id p))
+                      (connections-pending c)))))
 
 (define (connections-attached c session-id)
   "The connections attached to SESSION-ID now."
@@ -242,7 +259,7 @@ answer wins; when every recipient declined, the request is settled as unanswered
     (when p
       (with-mutex (pending-mutex p)
         (cond
-         ((pending-answer p) #t)
+         ((or (pending-answer p) (zero? (pending-remaining p))) #t)
          (answer (set-pending-answer! p answer))
          (else (set-pending-remaining! p (- (pending-remaining p) 1))))
         (when (or (pending-answer p) (<= (pending-remaining p) 0))
@@ -261,7 +278,7 @@ answer wins; when every recipient declined, the request is settled as unanswered
     (set-connections-next-id! c (+ 1 (connections-next-id c)))
     (if (null? recipients)
         #f
-        (let ((p (%make-pending (make-mutex) (make-condition-variable) #f (length recipients))))
+        (let ((p (%make-pending (make-mutex) (make-condition-variable) #f (length recipients) session-id recipients)))
           (hash-set! (connections-pending c) id p)
           (for-each (lambda (conn) (write! id kind payload conn)) recipients)
           (with-mutex (pending-mutex p)
@@ -270,6 +287,13 @@ answer wins; when every recipient declined, the request is settled as unanswered
                 (wait-condition-variable (pending-condvar p) (pending-mutex p))
                 (loop))))
           (hash-remove! (connections-pending c) id)
+          ;; The original recipient set is fixed even if another tab attaches.
+          (for-each (lambda (conn)
+                      (let ((cb (and (list? conn) (= (length conn) 4)
+                                  (procedure? (cadddr conn)) (cadddr conn))))
+                        (when cb (catch 'system-error
+                          (lambda () (cb conn id session-id)) (lambda _ #f)))))
+                    recipients)
           (pending-answer p)))))
 
 (define-record-type <host>
@@ -542,6 +566,19 @@ answered: a control operation returns a value, never a stream.
               (make-turn-result state text)))
           (lambda () (host-release! h (session-id-value session-id) holder))))))
 
+;; Stop only the requesting turn's waits. A withdrawn request has no
+;; answer, even if a late approval arrives before the worker wakes up.
+(define (withdraw-requests! h session)
+  (let* ((pending (connections-pending (host-attachments h)))
+         (waits (hash-map->list (lambda (key p) p) pending)))
+    (for-each
+     (lambda (p)
+       (when (equal? session (pending-session p))
+         (with-mutex (pending-mutex p)
+           (set-pending-remaining! p 0)
+           (signal-condition-variable (pending-condvar p)))))
+     waits)))
+
 (define (cancel h session-id . options)
   "Cancel the turn SESSION-ID is running. Cancelling is a write on the session, so it needs
    the turn claim: the holder cancels its own turn; another connection is refused with the
@@ -554,7 +591,12 @@ answered: a control operation returns a value, never a stream.
     (if (and held (not (eq? (car held) holder)))
         (make-claim-refusal (session-id-value session-id) (car held) (cdr held)
                             (format #f "this session is being written by ~a (since ~a); only that connection can cancel its turn" (car held) (cdr held)))
-        ((backend-op h 'cancel) (session-id-value session-id)))))
+        (let* ((sid (session-id-value session-id))
+               (state ((backend-op h 'cancel) sid)))
+          ;; The loop must see 'stopped before an unanswered tool returns.
+          (when (and held (memq state '(done cancelled)))
+            (withdraw-requests! h sid))
+          state))))
 
 (define (close-session h session-id)
   "\"History is kept\" — the mapping is dropped from the live set, the session is closed."
@@ -758,8 +800,20 @@ default is used."
                             ;; that takes one gets it; one that does not takes text alone.
                             (mode (let ((p (and (list? options) (assq 'mode options))))
                                     (and p (cdr p))))
-                            (rest (if (and mode (memq 'mode (map car (source))))
-                                      (list (list (cons 'mode mode)))
+                            ;; Attachment references travel with the user task. They are
+                            ;; record data, not a second transport: keep them in the same
+                            ;; options alist as the input mode.
+                            (attachments (let ((p (and (list? options) (assq 'attachments options))))
+                                           (and p (cdr p))))
+                            (prompt-options
+                             (append (if (and mode (memq 'mode (map car (source))))
+                                         (list (cons 'mode mode))
+                                         '())
+                                     (if (pair? attachments)
+                                         (list (cons 'attachments attachments))
+                                         '())))
+                            (rest (if (pair? prompt-options)
+                                      (list prompt-options)
                                       '())))
                        (cond ((not s) 'closed)
                              ((not ((op 'live?) s)) 'closed)
