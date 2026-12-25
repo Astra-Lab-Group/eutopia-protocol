@@ -16,6 +16,7 @@
 
 ;;; The modules under test. An implementation provides them.
 (use-modules (eutopia protocol-host)
+             (eutopia protocol-direct)
              (eutopia protocol-acp)
              (eutopia protocol-a2a)
              (eutopia protocol-direct))
@@ -1050,6 +1051,94 @@
            (equal? (cdr (assq 'resources row)) '())
            (not (cdr (assq 'connected row)))
            (not (assq 'url row))))))
+
+;;; ---------------------------------------------------------------------------
+;;; Projects (protocol.md §Projects)
+;;; ---------------------------------------------------------------------------
+
+(check-that "a project is created, listed in creation order, and its name cannot be taken twice"
+  ;; protocol.md §Projects: "Makes a project and answers it. A name already taken is refused,
+  ;; not overwritten."
+  (let* ((h (make-protocol-host
+             #:backend (list (cons 'open (lambda (s) 'sess-1))
+                             (cons 'live? (lambda (id) #t))
+                             (cons 'prompt (lambda (a b c) 'done))
+                             (cons 'cancel (lambda (a) 'cancelled))
+                             (cons 'close (lambda (a) 'closed))
+                             (cons 'delete (lambda (a) #t))
+                             (cons 'select-model (lambda (a b c d) #t)))))
+         (a (project-create h "Alpha" "the first one"))
+         (b (project-create h "Beta" #f)))
+    (and (equal? (cdr (assq 'name a)) "Alpha")
+         (equal? (cdr (assq 'description a)) "the first one")
+         ;; an absent description stays absent
+         (not (assq 'description b))
+         (equal? (map (lambda (r) (cdr (assq 'name r)))
+                     (vector->list (cdr (assq 'items (project-list h)))))
+                 '("Alpha" "Beta"))
+         ;; a second "Alpha" is refused, not overwritten
+         (catch #t (lambda () (project-create h "Alpha" #f) #f) (lambda (k . a) #t)))))
+
+(check-that "a session belongs to none until it is moved, and the move is the caller's act"
+  ;; protocol.md §Projects: "A session belongs to at most one project, and to none by default.
+  ;; None is a real affiliation — the session is in the list, ungrouped." The move changes no
+  ;; record: the affiliation is not in the record.
+  (let* ((h (make-protocol-host
+             #:backend (list (cons 'open (lambda (s) 'sess-1))
+                             (cons 'live? (lambda (id) #t))
+                             (cons 'prompt (lambda (a b c) 'done))
+                             (cons 'cancel (lambda (a) 'cancelled))
+                             (cons 'close (lambda (a) 'closed))
+                             (cons 'delete (lambda (a) #t))
+                             (cons 'select-model (lambda (a b c d) #t)))))
+         (sid (new-session h 'protocol))
+         (p (project-create h "Alpha" #f))
+         (pid (cdr (assq 'id p))))
+    (project-move h 'protocol (session-id-value sid) pid)
+    (let* ((row (host-mapping h 'protocol 'sess-1))
+           (summaries (session-summaries h (list-sessions h 'protocol #t)))
+           (entry (car (vector->list (cdr (assq 'items summaries))))))
+      (and (equal? (mapping-affiliation row) pid)
+           ;; the session-list row carries the project, by identity and name
+           (equal? (cdr (assq 'id (cdr (assq 'project entry)))) pid)
+           (equal? (cdr (assq 'name (cdr (assq 'project entry)))) "Alpha")))))
+
+(check-that "a session moved to no project is listed ungrouped, and its row says so by leaving the field out"
+  ;; protocol.md §Projects: with no `project` it belongs to none.
+  (let* ((h (make-protocol-host
+             #:backend (list (cons 'open (lambda (s) 'sess-1))
+                             (cons 'live? (lambda (id) #t))
+                             (cons 'prompt (lambda (a b c) 'done))
+                             (cons 'cancel (lambda (a) 'cancelled))
+                             (cons 'close (lambda (a) 'closed))
+                             (cons 'delete (lambda (a) #t))
+                             (cons 'select-model (lambda (a b c d) #t)))))
+         (sid (new-session h 'protocol))
+         (pid (cdr (assq 'id (project-create h "Alpha" #f))))
+         (before (car (vector->list (cdr (assq 'items
+                                                (session-summaries h (list-sessions h 'protocol #t))))))))
+    (project-move h 'protocol 'sess-1 pid)
+    (project-move h 'protocol 'sess-1 "")
+    (let ((after (car (vector->list (cdr (assq 'items
+                                               (session-summaries h (list-sessions h 'protocol #t))))))))
+      ;; a session that belongs to none has no project field at all — not an empty object
+      (and (not (assq 'project before))
+           (not (assq 'project after))
+           (not (mapping-affiliation (host-mapping h 'protocol 'sess-1)))))))
+
+(check-that "naming a project that does not exist is refused"
+  ;; protocol.md §Projects: "A relation to nothing is a mistake a caller made."
+  (let* ((h (make-protocol-host
+             #:backend (list (cons 'open (lambda (s) 'sess-1))
+                             (cons 'live? (lambda (id) #t))
+                             (cons 'prompt (lambda (a b c) 'done))
+                             (cons 'cancel (lambda (a) 'cancelled))
+                             (cons 'close (lambda (a) 'closed))
+                             (cons 'delete (lambda (a) #t))
+                             (cons 'select-model (lambda (a b c d) #t)))))
+         (sid (new-session h 'protocol)))
+    (catch #t (lambda () (project-move h 'protocol 'sess-1 "no-such-project") #f)
+           (lambda (k . a) #t))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; session/pressure (protocol.md §Context pressure)

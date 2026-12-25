@@ -24,7 +24,7 @@
             direct-dispatch direct-serve
             direct-write-update direct-write-request direct-notifier
             direct-write-capability-refresh
-            new-id id-valid?
+            new-id id-valid? session-summaries
             protocol-direct-effect-body protocol-direct-service))
 
 (define (component-provides) '(eutopia-protocol-direct))
@@ -352,11 +352,19 @@
   "The host's mapping rows as one session-list page: { items, cursor, has_more }."
   (let ((items (map (lambda (row)
                       (let* ((sid (cdr (assq 'internal row)))
-                             (activity (cdr (assq 'activity row))))
-                        (list (cons 'id sid)
-                              (cons 'state (session-state-of host sid))
-                              (cons 'lastActivity activity)
-                              (cons 'title ""))))
+                             (activity (cdr (assq 'activity row)))
+                             ;; protocol.md §Session list: the project the session belongs to,
+                             ;; or absent when it belongs to none. `project` is a field the row
+                             ;; carries; a row that carries none says so by leaving it out.
+                             (project (cdr (assq 'project row))))
+                        (append
+                         (list (cons 'id sid)
+                               (cons 'state (session-state-of host sid))
+                               (cons 'lastActivity activity)
+                               (cons 'title ""))
+                         (if project
+                             (list (cons 'project (project-row-of host project)))
+                             '()))))
                     rows)))
     ;; guile-json writes a list as an object and a vector as an array (an array is a
     ;; vector on the way out, protocol-host.scm): a list of summaries is a vector here so
@@ -435,6 +443,18 @@ name, kebab-case: `session-prompt` for a method the document names `session/prom
     ;; protocol.md §MCP servers: the servers the deployment declares, or an empty list when
     ;; it declares none.
     (wire (mcp-servers host)))
+   ((string=? method "project-list")
+    ;; protocol.md §Projects: the roster, in creation order.
+    (wire (project-list host)))
+   ((string=? method "project-create")
+    (wire (project-create host (param params "name" "") (param params "description" #f))))
+   ((string=? method "project-move")
+    ;; The affiliation is the caller's act; the session's record is untouched. The mapping is
+    ;; keyed by the session's own identifier (protocol.md §Session: session-new answers that
+    ;; identifier), which is the session-id's value.
+    (let ((s (sid params))
+          (project (param params "project" #f)))
+      (wire (project-move host 'protocol (session-id-value s) project))))
    ((string=? method "session-pressure")
     ;; protocol.md §Context pressure: the reading, or nothing when the deployment has none.
     (wire (pressure host (sid params))))

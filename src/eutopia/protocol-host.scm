@@ -13,7 +13,8 @@
   #:export (make-protocol-host host-restart
             ensure-session new-session prompt cancel close-session list-sessions
             delete-session rewind fork select-model history trajectory models pressure usage queue jobs-reading
-            skills-catalogue mcp-servers
+            skills-catalogue mcp-servers project-list project-create project-move project-row-of
+            mapping-affiliation
             config-describe config-set
             host-mapping mapping-internal mapping-created mapping-activity
             host-session-live?
@@ -44,11 +45,16 @@
 ;;; a backend that kept its sessions elsewhere works unchanged.
 
 (define-record-type <mapping>
-  (make-mapping internal created activity)
+  (make-mapping internal created activity affiliation)
   mapping?
   (internal mapping-internal)
   (created  mapping-created)
-  (activity mapping-activity))
+  (activity mapping-activity)
+  ;; protocol.md §Projects: the project this session belongs to, by identity, or #f when it
+  ;; belongs to none. "None is a real affiliation — the session is in the list, ungrouped —
+  ;; rather than a missing value a surface has to guess about." The affiliation is the
+  ;; caller's act and lives here, not in the session's record.
+  (affiliation mapping-affiliation))
 
 (define (mapping-key protocol external)
   (cons protocol external))
@@ -66,6 +72,10 @@
          (h (make-hash-table)))
     (vector 'store h p #f)))   ; table, path, loaded?
 
+;; protocol.md §Projects: a project is an entity of its own, so it is kept in its own store —
+;; one file, read back whole, the same way the mapping is. It is not a row of the session
+;; mapping: a project exists whether or not any session belongs to it, and a mapping row is a
+;; fact about one session.
 (define (store-hash s) (vector-ref s 1))
 (define (store-path s)
   (let ((p (vector-ref s 2)))
@@ -114,7 +124,10 @@
                   (model-selection-model sel)
                   (model-selection-reasoning sel)))
           (mapping-created row)
-          (mapping-activity row))))
+          (mapping-activity row)
+          ;; the affiliation, or #f: a store written before projects existed has no seventh
+          ;; column, and a session that belongs to no project is exactly that
+          (mapping-affiliation row))))
 
 (define (store-flush! s)
   "Write the table to the store's path, whole: an old file or a new one, never half."
@@ -155,6 +168,9 @@
                         (sel (list-ref row 3))
                         (created (list-ref row 4))
                         (activity (list-ref row 5))
+                        ;; a row written before projects existed has no seventh column:
+                        ;; belonging to no project is what an absent one means
+                        (affiliation (and (> (length row) 6) (list-ref row 6)))
                         (sid (make-session-id value
                                               (if (pair? sel)
                                                   (make-model-selection (list-ref sel 0)
@@ -162,7 +178,7 @@
                                                                         (list-ref sel 2))
                                                   (default-model-selection)))))
                    (hash-set! (store-hash s) (cons protocol external)
-                              (make-mapping sid created activity))))
+                              (make-mapping sid created activity affiliation))))
                doc)))
           (lambda (k . a) #f))))
     (when (store-path s) (vector-set! s 3 #t))))
@@ -298,7 +314,7 @@ answer wins; when every recipient declined, the request is settled as unanswered
           (pending-answer p)))))
 
 (define-record-type <host>
-  (%make-host store backend adapters clients hook claims attachments)
+  (%make-host store backend adapters clients hook claims attachments projects)
   host?
   (store host-store)
   (backend host-backend)
@@ -310,7 +326,10 @@ answer wins; when every recipient declined, the request is settled as unanswered
   (claims host-claims set-host-claims!)
   ;; Who is attached to each session, and the requests waiting on an answer
   ;; (session-ownership.md: the host owns the claims and the request round trip).
-  (attachments host-attachments))
+  (attachments host-attachments)
+  ;; protocol.md §Projects: the projects this deployment holds. Its own store, because a
+  ;; project is an entity rather than a fact about one session.
+  (projects host-projects))
 
 (define (set-prompt-hook! h hook)
   "Replace what `prompt` does, so a caller can observe which path a cancel takes. It is not a
@@ -318,13 +337,22 @@ place to implement a prompt."
   (set-host-prompt-hook! h hook)
   h)
 
+;; protocol.md §Projects: the project store is the host's own, read through the accessor the
+;; <host> record defines — so these come after that record, not before it.
+(define (project-store h) (host-projects h))
+(define (project-table h) (store-hash (project-store h)))
+
 
 (define* (make-protocol-host #:key backend (store (new-store)))
   "A host over BACKEND and STORE. Two hosts built over one store are the same mapping seen
 twice, which is what a restart is."
   (unless backend
     (error "protocol-host: a host needs a session backend"))
-  (%make-host store backend '() '() #f '() (make-connections)))
+  (%make-host store backend '() '() #f '() (make-connections)
+              (new-store (list (cons 'path
+                                     (lambda ()
+                                       (let ((p (store-path store)))
+                                         (and p (string-append (dirname p) "/projects.scm")))))))))
 
 ;;; "The host performs no protocol's work": it holds no wire-format state at all, and says so
 ;;; with an empty list rather than by leaving the question unanswered.
@@ -332,7 +360,8 @@ twice, which is what a restart is."
 
 (define (host-restart h)
   "The same mapping, a fresh host. Nothing upstream is touched."
-  (%make-host (host-store h) (host-backend h) '() '() (host-prompt-hook h) '() (make-connections)))
+  (%make-host (host-store h) (host-backend h) '() '() (host-prompt-hook h) '() (make-connections)
+              (host-projects h)))
 
 (define (host-attach! h session-id connection)
   "Attach a connection to a session (session-ownership.md: attaching is not writing)."
@@ -444,7 +473,7 @@ how it is written, and this is the one conversion between the two."
       (let* ((id (backend-create! h '()))
              (created (current-time)))
         (mapping-set! store protocol external
-                      (make-mapping (make-session-id id (default-model-selection)) created created)))))))
+                      (make-mapping (make-session-id id (default-model-selection)) created created #f)))))))
 
 (define* (ensure-session h protocol external #:optional selection)
   "\"Resumes when the key is mapped, creates otherwise.\" A mapped key whose session is no
@@ -457,12 +486,13 @@ backend says whether that session still exists."
       (mapping-set! store protocol external
                     (make-mapping (mapping-internal row)
                                   (mapping-created row)
-                                  (current-time)))
+                                  (current-time)
+                                  (mapping-affiliation row)))
       (mapping-internal row))
      (else
       (let* ((id (backend-create! h (or selection '())))
              (created (current-time))
-             (fresh (make-mapping (make-session-id id (default-model-selection)) created created)))
+             (fresh (make-mapping (make-session-id id (default-model-selection)) created created #f)))
         (mapping-set! store protocol external fresh)
         (mapping-internal fresh))))))
 
@@ -472,9 +502,122 @@ the caller names it by from then on. protocol.md §Session: `session-new` alloca
 identifier; it does not resume one. The mapping keeps its row so the session stays listed."
   (let* ((id (backend-create! h '()))
          (created (current-time))
-         (fresh (make-mapping (make-session-id id (default-model-selection)) created created)))
+         (fresh (make-mapping (make-session-id id (default-model-selection)) created created #f)))
     (mapping-set! (host-store h) protocol id fresh)
     (mapping-internal fresh)))
+
+;;; ---------------------------------------------------------------------------
+;;; Projects (protocol.md §Projects)
+;;; ---------------------------------------------------------------------------
+;;;
+;;; "A project is an entity of its own, and a session belongs to one by a relation rather than
+;;; by carrying a name." The project roster lives in its own store — a project exists whether
+;;; or not a session belongs to it — and the relation lives on the session's mapping row, so
+;;; nothing about the session's record changes when it moves.
+
+(define (project-row? row)
+  "One project as the wire carries it: an identity, the name a person reads, and an optional
+   description (protocol.md §Projects)."
+  (and (list? row) (assq 'id row) (assq 'name row)))
+
+(define (project-store-flush! h)
+  "Write the project roster whole: an old file or a new one, never half."
+  (let* ((s (project-store h))
+         (p (store-path s)))
+    (when p
+      (let ((rows (map (lambda (v) v) (hash-map->list (lambda (k v) v) (project-table h)))))
+        (let ((dir (dirname p)))
+          (unless (file-exists? dir)
+            (catch #t (lambda () (mkdir dir #o700)) (lambda (k . a) #f))))
+        (let ((tmp (string-append p ".tmp")))
+          (call-with-output-file tmp
+            (lambda (port) (write (sort rows (lambda (a b) (< (project-seq a) (project-seq b)))) port)
+                    (newline port) (force-output port)))
+          (rename-file tmp p))))))
+
+(define (project-seq row) (let ((p (assq 'seq row))) (if p (cdr p) 0)))
+
+(define (project-load-once! s)
+  "Load the project file the first time the path is known, then never again."
+  (unless (vector-ref s 3)
+    (let ((p (store-path s)))
+      (when (and p (file-exists? p))
+        (catch #t
+          (lambda ()
+            (let* ((port (open-input-file p))
+                   (doc (read port)))
+              (close-port port)
+              (for-each (lambda (row)
+                          (when (project-row? row)
+                            (hash-set! (store-hash s) (cdr (assq 'id row)) row)))
+                        doc)))
+          (lambda (k . a) #f))))
+    (when (store-path s) (vector-set! s 3 #t))))
+
+(define (project-list h)
+  "The projects this deployment holds, in the order they were created (protocol.md §Projects)."
+  (project-load-once! (project-store h))
+  (list (cons 'items
+              (list->vector
+               (map (lambda (row) (project-row-of h (cdr (assq 'id row))))
+                    (sort (hash-map->list (lambda (k v) v) (project-table h))
+                          (lambda (a b) (< (project-seq a) (project-seq b)))))))))
+
+(define (project-find h id)
+  "The project ID names, or #f."
+  (project-load-once! (project-store h))
+  (let ((p (and id (hash-ref (project-table h) id)))) p))
+
+(define (project-name-taken? h name)
+  (let ((rows (hash-map->list (lambda (k v) v) (project-table h))))
+    (and (find (lambda (row) (equal? (cdr (assq 'name row)) name)) rows) #t)))
+
+(define (project-create h name description)
+  "Make a project and answer it (protocol.md §Projects). A name already taken is refused rather
+   than overwritten."
+  (when (or (not (string? name)) (string=? name ""))
+    (error "protocol-host: a project needs a name"))
+  (when (project-name-taken? h name)
+    (error "protocol-host: a project by that name is already held" name))
+  (let* ((seq (length (hash-map->list (lambda (k v) v) (project-table h))))
+         (id (format #f "p~a" (+ seq 1)))
+         (row (append (list (cons 'id id) (cons 'name name) (cons 'seq seq))
+                      (if description (list (cons 'description description)) '()))))
+    (hash-set! (project-table h) id row)
+    (project-store-flush! h)
+    ;; the wire carries { id, name, description? }: the sequence orders the roster and is not
+    ;; a field a surface reads (protocol.md §Projects)
+    (project-row-of h id)))
+
+(define (project-row-of h id)
+  "The row the wire carries for project ID: identity, name, optional description — not the
+   sequence the store keeps for ordering."
+  (let ((row (project-find h id)))
+    (and row
+         (append (list (cons 'id (cdr (assq 'id row)))
+                       (cons 'name (cdr (assq 'name row))))
+                 (let ((d (assq 'description row))) (if d (list d) '()))))))
+
+(define (project-move h protocol external project)
+  "Put a session in a project, or in none (protocol.md §Projects). Moving is the caller's act:
+   nothing about the session's record changes, because the affiliation is not in the record.
+   Naming a project that does not exist is refused. A project of `#f` or the empty string is
+   'belongs to none'."
+  (let* ((project (cond ((not project) #f)
+                        ((and (string? project) (string=? project "")) #f)
+                        ;; an empty <project/> element reaches here as the empty list
+                        ((null? project) #f)
+                        (else project)))
+         (row (mapping-ref (host-store h) protocol external)))
+    (when (and project (not (project-find h project)))
+      (error "protocol-host: no project by that identity" project))
+    (when row
+      (mapping-set! (host-store h) protocol external
+                    (make-mapping (mapping-internal row)
+                                  (mapping-created row)
+                                  (mapping-activity row)
+                                  project))
+      'ok)))
 
 (define (host-mapping h protocol external)
   "The row the key names, or #f."
@@ -486,7 +629,8 @@ identifier; it does not resume one. The mapping keeps its row so the session sta
       (mapping-set! (host-store h) protocol external
                     (make-mapping (mapping-internal row)
                                   (mapping-created row)
-                                  (current-time))))))
+                                  (current-time)
+                                  (mapping-affiliation row))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Session ownership (session-ownership.md)
@@ -618,7 +762,12 @@ answered: a control operation returns a value, never a stream.
                                  (cons 'external (cdr (car keys)))
                                  (cons 'internal (mapping-internal row))
                                  (cons 'created (mapping-created row))
-                                 (cons 'activity (mapping-activity row)))))
+                                 (cons 'activity (mapping-activity row))
+                                 ;; protocol.md §Projects: the affiliation, or absent when
+                                 ;; the session belongs to none
+                                 (if (mapping-affiliation row)
+                                     (cons 'project (mapping-affiliation row))
+                                     (cons 'project #f)))))
                (loop (cdr keys) (cons entry out))))))))
 
 (define (delete-session h protocol external)
@@ -640,7 +789,7 @@ old session stays addressable, archived, by the id the answer carries."
                  (backend-create! h '())))
          (created (current-time)))
     (mapping-set! (host-store h) protocol external
-                  (make-mapping (make-session-id id (default-model-selection)) created created))
+                  (make-mapping (make-session-id id (default-model-selection)) created created #f))
     (list (cons 'session (make-session-id id (default-model-selection)))
           (cons 'previous previous))))
 
@@ -657,7 +806,7 @@ the interface opens as a new tab, not a replacement for the current one."
     ;; the branch is a session of its own: a mapping row under its own identifier, so
     ;; session-list names it and a later call addresses it
     (mapping-set! (host-store h) protocol id
-                  (make-mapping (make-session-id id (default-model-selection)) created created))
+                  (make-mapping (make-session-id id (default-model-selection)) created created #f))
     (list (cons 'session (make-session-id id (default-model-selection)))
           (cons 'previous source))))
 
@@ -1145,6 +1294,12 @@ default is used."
         (cons 'models (lambda () (models host)))
         (cons 'skills-catalogue (lambda () (skills-catalogue host)))
         (cons 'mcp-servers (lambda () (mcp-servers host)))
+        ;; protocol.md §Projects: the roster, the creation, and the move. A project is an
+        ;; entity of its own; a session belongs to one by a relation.
+        (cons 'project-list (lambda () (project-list host)))
+        (cons 'project-create (lambda (name description) (project-create host name description)))
+        (cons 'project-move (lambda (protocol external project)
+                              (project-move host protocol external project)))
         ;; protocol.md §Context pressure: the reading, or nothing when the backend has none.
         (cons 'pressure (lambda (session-id) (pressure host session-id)))
         (cons 'usage (lambda (session-id) (usage host session-id)))
