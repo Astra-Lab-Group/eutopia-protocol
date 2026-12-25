@@ -1181,6 +1181,46 @@
          (serving (cdr (assq 'serving (cdr svc)))))
     serving))
 
+;;; ---------------------------------------------------------------------------
+;;; The wire writes a number as its digits (protocol.md §Transport)
+;;; ---------------------------------------------------------------------------
+
+(check-that "a fraction on the wire is a number a client can parse"
+  ;; `fraction` is `surface-tokens ÷ window`, which for most readings is a rational: 4/200000
+  ;; is `1/50000` in the reader's own spelling. The wire writes a number as its digits, so a
+  ;; fraction written as a fraction is not a number to a client reading digits — and the
+  ;; interface, which parses the digits, would refuse the whole reading (protocol.md §Context
+  ;; pressure: a figure that cannot be attributed is not shown).
+  (let* ((out (open-output-string))
+         (in (open-input-string
+              (string-append
+               "<hello id=\"20261219_a3f19c2b7c4d8e9f\">"
+               "<protocol>0.0.1</protocol><kind>ui-server</kind>"
+               "<capabilities><item>streaming</item></capabilities></hello>"
+               "<session-new id=\"20261219_a3f19c2b7c4d8e9f\"><session>k</session></session-new>"
+               "<session-pressure id=\"20261219_a3f19c2b7c4d8e9f\"><session>session-1</session></session-pressure>")))
+         (backend (append (make-test-session-backend)
+                          (list (cons 'pressure
+                                      (lambda (id)
+                                        ;; the reading the token meter answers for a small
+                                        ;; surface against a large window: a rational fraction
+                                        '((surface-tokens . 4) (window . 200000)
+                                          (fraction . 1/50000)
+                                          (next-request-estimate . 4)))))))
+         (h (make-protocol-host #:backend backend))
+         (serving (direct-serving-of h in out)))
+    (direct-serve serving in out)
+    (let* ((text (get-output-string out))
+           (m (string-contains text "<fraction>")))
+      (and m
+           (let* ((start (+ m (string-length "<fraction>")))
+                  (end (or (string-index text #\< start) (string-length text)))
+                  (shown (substring text start end)))
+             (and (not (string-contains shown "/"))
+                  (let ((n (string->number shown)))
+                    (and n (exact->inexact n) (< 0 n) (< n 1)))))))))
+
+
 (check-that "the direct wire speaks protocol.md's method names"
   (let* ((out (open-output-string))
          (in (open-input-string

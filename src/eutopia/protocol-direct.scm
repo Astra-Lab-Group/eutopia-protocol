@@ -57,9 +57,14 @@
     (list->string (reverse out))))
 
 (define (wire-value value)
-  "A host scalar as the wire writes it: text, a number as its digits, a boolean as true/false."
+  "A host scalar as the wire writes it: text, a number as its digits, a boolean as true/false.
+
+   A number that is not exact — a rational, an inexact real — is written as its decimal
+   approximation rather than in the reader's own spelling: `1/50000` is a fraction, and a
+   client reading the wire's digits for a number would parse it as nothing at all."
   (cond ((string? value) value)
-        ((number? value) (number->string value))
+        ((and (number? value) (exact? value) (integer? value)) (number->string value))
+        ((number? value) (number->string (exact->inexact value)))
         ((boolean? value) (if value "true" "false"))
         (else value)))
 
