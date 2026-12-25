@@ -418,6 +418,21 @@ name, kebab-case: `session-prompt` for a method the document names `session/prom
     (wire (session-summaries host (list-sessions host 'protocol #t))))
    ((string=? method "session-models")
     (wire (models host)))
+   ((string=? method "session-pressure")
+    ;; protocol.md §Context pressure: the reading, or nothing when the deployment has none.
+    (wire (pressure host (sid params))))
+   ((string=? method "session-usage")
+    ;; protocol.md §Usage: what the session's calls cost, or nothing when the deployment
+    ;; keeps no usage accounting.
+    (wire (usage host (sid params))))
+   ((string=? method "session-queue")
+    ;; protocol.md §Queue: what is waiting in the session's inbox, or an empty list when
+    ;; nothing is waiting.
+    (wire (queue host (sid params))))
+   ((string=? method "session-jobs")
+    ;; protocol.md §Jobs: the background jobs this session owns, or an empty list when it
+    ;; started none.
+    (wire (jobs-reading host (sid params))))
    ((string=? method "session-select-model")
     (wire (select-model host (sid params) (param params "provider" #f)
                         (param params "model" #f) (param params "reasoning" #f))))

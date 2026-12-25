@@ -887,6 +887,232 @@
          (equal? (models bare) '()))))
 
 ;;; ---------------------------------------------------------------------------
+;;; session/pressure (protocol.md §Context pressure)
+;;; ---------------------------------------------------------------------------
+
+(check-that "pressure answers the backend's reading, or nothing when the backend has none"
+  (let* ((reading '((surface-tokens . 1420) (window . 200000) (fraction . 0.0071)
+                    (next-request-estimate . 1478)))
+         (h (make-protocol-host
+             #:backend (list (cons 'open (lambda (s) 'sess-1))
+                             (cons 'live? (lambda (id) #t))
+                             (cons 'pressure (lambda (id) reading))
+                             (cons 'prompt (lambda (a b c) 'done))
+                             (cons 'cancel (lambda (a) 'cancelled))
+                             (cons 'close (lambda (a) 'closed))
+                             (cons 'delete (lambda (a) #t)))))
+         (bare (make-protocol-host
+                #:backend (list (cons 'open (lambda (s) 'sess-1))
+                                (cons 'live? (lambda (id) #t))
+                                (cons 'prompt (lambda (a b c) 'done))
+                                (cons 'cancel (lambda (a) 'cancelled))
+                                (cons 'close (lambda (a) 'closed))
+                                (cons 'delete (lambda (a) #t))))))
+    ;; The reading is the backend's, field for field.
+    (and (equal? (pressure h (ensure-session h 'acp "k")) reading)
+         ;; protocol.md §Context pressure: "no window means no reading" — a backend with no
+         ;; reading answers nothing at all, never a figure measured against a limit that is
+         ;; not there.
+         (let ((none (pressure bare (ensure-session bare 'acp "k"))))
+           (or (null? none) (not none))))))
+
+(check-that "a reading with a field the contract does not name is projected to those it does"
+  ;; The meter reports `positions` for the compaction policy as well; that is the
+  ;; deployment's own bookkeeping. The wire carries the four fields the contract defines and
+  ;; no other, so a reading that carries more is projected, not passed on whole nor dropped.
+  (let ((h (make-protocol-host
+            #:backend (list (cons 'open (lambda (s) 'sess-1))
+                            (cons 'live? (lambda (id) #t))
+                            (cons 'pressure (lambda (id)
+                                              '((surface-tokens . 1420) (window . 200000)
+                                                (fraction . 0.0071) (positions . (1 2 3))
+                                                (next-request-estimate . 1478))))
+                            (cons 'prompt (lambda (a b c) 'done))
+                            (cons 'cancel (lambda (a) 'cancelled))
+                            (cons 'close (lambda (a) 'closed))
+                            (cons 'delete (lambda (a) #t))))))
+    (equal? (pressure h (ensure-session h 'acp "k"))
+            '((surface-tokens . 1420) (window . 200000) (fraction . 0.0071)
+              (next-request-estimate . 1478)))))
+
+(check-that "a pressure reading that is not the contract's shape is refused, not passed on"
+  (let ((h (make-protocol-host
+            #:backend (list (cons 'open (lambda (s) 'sess-1))
+                            (cons 'live? (lambda (id) #t))
+                            ;; a backend that answers something else: a host must not hand
+                            ;; the surface a number it cannot attribute.
+                            (cons 'pressure (lambda (id) '((nonsense . 1))))
+                            (cons 'prompt (lambda (a b c) 'done))
+                            (cons 'cancel (lambda (a) 'cancelled))
+                            (cons 'close (lambda (a) 'closed))
+                            (cons 'delete (lambda (a) #t))))))
+    (let ((answer (pressure h (ensure-session h 'acp "k"))))
+      (or (null? answer) (not answer)))))
+
+;;; ---------------------------------------------------------------------------
+;;; session/usage (protocol.md §Usage)
+;;; ---------------------------------------------------------------------------
+
+(check-that "usage answers the sums the backend counted, and a cache total only when one was counted"
+  ;; protocol.md §Usage: the totals are sums over the record's `usage` entries. `cache-read`
+  ;; travels only when a provider reported it — a zero would claim the providers counted zero
+  ;; cached tokens, which is a different fact from their not counting them.
+  (let* ((reading '((prompt . 3600) (completion . 1020) (cache-read . 2700)
+                    (compactions . 2) (output-speed . 42)))
+         (silent '((prompt . 800) (completion . 120) (compactions . 0)))
+         (h (make-protocol-host
+             #:backend (list (cons 'open (lambda (s) 'sess-1))
+                             (cons 'live? (lambda (id) #t))
+                             (cons 'usage (lambda (id) reading))
+                             (cons 'prompt (lambda (a b c) 'done))
+                             (cons 'cancel (lambda (a) 'cancelled))
+                             (cons 'close (lambda (a) 'closed))
+                             (cons 'delete (lambda (a) #t)))))
+         (h2 (make-protocol-host
+              #:backend (list (cons 'open (lambda (s) 'sess-1))
+                              (cons 'live? (lambda (id) #t))
+                              (cons 'usage (lambda (id) silent))
+                              (cons 'prompt (lambda (a b c) 'done))
+                              (cons 'cancel (lambda (a) 'cancelled))
+                              (cons 'close (lambda (a) 'closed))
+                              (cons 'delete (lambda (a) #t))))))
+    (and (equal? (usage h (ensure-session h 'acp "k"))
+                 ;; the projection orders the required fields first, then the optional ones,
+                 ;; so the answer is compared field for field rather than by list order
+                 '((prompt . 3600) (completion . 1020) (compactions . 2)
+                   (cache-read . 2700) (output-speed . 42)))
+         ;; A backend that counted no cache answers no `cache-read` field at all.
+         (let ((none (usage h2 (ensure-session h2 'acp "k"))))
+           (and (pair? none)
+                (not (assq 'cache-read none))
+                ;; and no rate: there is nothing to measure, not a measurement of nothing
+                (not (assq 'output-speed none))
+                ;; `compactions` is required and is zero for a record never compacted
+                (equal? (assq-ref none 'compactions) 0))))))
+
+(check-that "usage carries a rate only when the record has a rate to measure"
+  ;; protocol.md §Usage: `output-speed` is measured from the record's own timestamps, and a
+  ;; record with no completed call answers nothing rather than a zero that looks like a
+  ;; measurement — the same rule as `cache-read`.
+  (let* ((measured '((prompt . 3600) (completion . 1020) (compactions . 1)
+                     (output-speed . 42)))
+         (unmeasured '((prompt . 800) (completion . 120) (compactions . 0)))
+         (h (make-protocol-host
+             #:backend (list (cons 'open (lambda (s) 'sess-1))
+                             (cons 'live? (lambda (id) #t))
+                             (cons 'usage (lambda (id) measured))
+                             (cons 'prompt (lambda (a b c) 'done))
+                             (cons 'cancel (lambda (a) 'cancelled))
+                             (cons 'close (lambda (a) 'closed))
+                             (cons 'delete (lambda (a) #t)))))
+         (h2 (make-protocol-host
+              #:backend (list (cons 'open (lambda (s) 'sess-1))
+                              (cons 'live? (lambda (id) #t))
+                              (cons 'usage (lambda (id) unmeasured))
+                              (cons 'prompt (lambda (a b c) 'done))
+                              (cons 'cancel (lambda (a) 'cancelled))
+                              (cons 'close (lambda (a) 'closed))
+                              (cons 'delete (lambda (a) #t))))))
+    (and (equal? (assq-ref (usage h (ensure-session h 'acp "k")) 'output-speed) 42)
+         (not (assq 'output-speed (usage h2 (ensure-session h2 'acp "k")))))))
+
+(check-that "usage answers nothing when the backend carries no usage at all"
+  ;; A deployment with no usage accounting has nothing to sum, and says so rather than
+  ;; answering zeroes that would look like a measurement.
+  (let ((h (make-protocol-host
+            #:backend (list (cons 'open (lambda (s) 'sess-1))
+                            (cons 'live? (lambda (id) #t))
+                            (cons 'prompt (lambda (a b c) 'done))
+                            (cons 'cancel (lambda (a) 'cancelled))
+                            (cons 'close (lambda (a) 'closed))
+                            (cons 'delete (lambda (a) #t))))))
+    (let ((answer (usage h (ensure-session h 'acp "k"))))
+      (or (null? answer) (not answer)))))
+
+;;; ---------------------------------------------------------------------------
+;;; session/queue (protocol.md §Queue)
+;;; ---------------------------------------------------------------------------
+
+(check-that "queue answers the messages waiting, with the mode each was submitted under"
+  ;; protocol.md §Queue: the queue is the loop's state read as it stands — a message leaves
+  ;; the inbox the moment the loop takes it, so this is what is waiting now. The mode travels
+  ;; with the text because `queue` and `steer` do different things when they are taken.
+  (let* ((waiting '((queue . "second thing") (steer . "change of plan")))
+         (h (make-protocol-host
+             #:backend (list (cons 'open (lambda (s) 'sess-1))
+                             (cons 'live? (lambda (id) #t))
+                             (cons 'queue (lambda (id) waiting))
+                             (cons 'prompt (lambda (a b c) 'done))
+                             (cons 'cancel (lambda (a) 'cancelled))
+                             (cons 'close (lambda (a) 'closed))
+                             (cons 'delete (lambda (a) #t))))))
+    (equal? (queue h (ensure-session h 'acp "k"))
+            (list (cons 'items waiting)))))
+
+(check-that "queue answers an empty list when nothing is waiting, not an error"
+  ;; A session that has never run has no inbox: nothing is waiting because nothing was
+  ;; submitted. An empty list says that; an error would say the session is broken.
+  (let ((h (make-protocol-host
+            #:backend (list (cons 'open (lambda (s) 'sess-1))
+                            (cons 'live? (lambda (id) #t))
+                            (cons 'queue (lambda (id) '()))
+                            (cons 'prompt (lambda (a b c) 'done))
+                            (cons 'cancel (lambda (a) 'cancelled))
+                            (cons 'close (lambda (a) 'closed))
+                            (cons 'delete (lambda (a) #t))))))
+    (equal? (queue h (ensure-session h 'acp "k")) '((items)))))
+
+;;; ---------------------------------------------------------------------------
+;;; session/jobs (protocol.md §Jobs)
+;;; ---------------------------------------------------------------------------
+
+(check-that "jobs answers the session's jobs, and nothing else"
+  ;; protocol.md §Jobs: the roster the jobs component holds for this session, read as it
+  ;; stands — the owner is a label on the registry, not an entry in the record. Only the
+  ;; session's own jobs appear; a job with no owner is listed by nobody.
+  (let* ((rows '(((id . 1) (label . "index the repository") (state . running))
+                 ((id . 2) (label . "build") (state . finished) (outcome . returned))))
+         (h (make-protocol-host
+             #:backend (list (cons 'open (lambda (s) 'sess-1))
+                             (cons 'live? (lambda (id) #t))
+                             (cons 'jobs (lambda (id) rows))
+                             (cons 'prompt (lambda (a b c) 'done))
+                             (cons 'cancel (lambda (a) 'cancelled))
+                             (cons 'close (lambda (a) 'closed))
+                             (cons 'delete (lambda (a) #t))))))
+    (equal? (jobs-reading h (ensure-session h 'acp "k"))
+            (list (cons 'items rows)))))
+
+(check-that "jobs answers an empty list when the session started none, not an error"
+  (let ((h (make-protocol-host
+            #:backend (list (cons 'open (lambda (s) 'sess-1))
+                            (cons 'live? (lambda (id) #t))
+                            (cons 'jobs (lambda (id) '()))
+                            (cons 'prompt (lambda (a b c) 'done))
+                            (cons 'cancel (lambda (a) 'cancelled))
+                            (cons 'close (lambda (a) 'closed))
+                            (cons 'delete (lambda (a) #t))))))
+    (equal? (jobs-reading h (ensure-session h 'acp "k")) '((items)))))
+
+(check-that "a job row missing its identity or label is not carried on the wire"
+  ;; protocol.md §Jobs: a row is an identity, a label and a state. A backend that answers
+  ;; something else has not answered a job, and the reading does not pass it on.
+  (let* ((rows '(((id . 1) (label . "good") (state . running))
+                 ((id . 2) (state . running))
+                 ((label . "no id") (state . running))
+                 ((id . 3) (label . "bad state") (state . bogus))))
+         (h (make-protocol-host
+             #:backend (list (cons 'open (lambda (s) 'sess-1))
+                             (cons 'live? (lambda (id) #t))
+                             (cons 'jobs (lambda (id) rows))
+                             (cons 'prompt (lambda (a b c) 'done))
+                             (cons 'cancel (lambda (a) 'cancelled))
+                             (cons 'close (lambda (a) 'closed))
+                             (cons 'delete (lambda (a) #t))))))
+    (equal? (cdr (assq 'items (jobs-reading h (ensure-session h 'acp "k"))))
+            '(((id . 1) (label . "good") (state . running))))))
+
+;;; ---------------------------------------------------------------------------
 ;;; config/describe and config/set (protocol.md §Configuration)
 ;;; ---------------------------------------------------------------------------
 

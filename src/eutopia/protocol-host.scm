@@ -12,7 +12,7 @@
   #:use-module (eutopia cordis)
   #:export (make-protocol-host host-restart
             ensure-session new-session prompt cancel close-session list-sessions
-            delete-session rewind fork select-model history models
+            delete-session rewind fork select-model history models pressure usage queue jobs-reading
             config-describe config-set
             host-mapping mapping-internal mapping-created mapping-activity
             host-session-live?
@@ -676,6 +676,106 @@ is capped at 500; ORDER is `latest` (the default) or `oldest`. A stale cursor an
       ((backend-op h 'models))
       '()))
 
+;;; protocol.md §Context pressure: the reading is the backend's, and a backend that carries
+;;; none answers nothing. The reading is projected to the four fields the contract names: a
+;;; meter also reports `positions` for the compaction policy, and that is the deployment's
+;;; internal bookkeeping — the wire carries what the contract defines, not everything a
+;;; component happens to compute ("a percentage with no source" cuts the other way too).
+;;; A reading that does not carry all four is not passed on at all.
+
+(define *pressure-fields* '(surface-tokens window fraction next-request-estimate))
+
+(define (pressure-reading v)
+  "V projected to the reading the contract defines, or #f when a field it names is missing."
+  (and (list? v)
+       (let ((fields (filter (lambda (p) (and (pair? p) (memq (car p) *pressure-fields*))) v)))
+         (and (= (length fields) (length *pressure-fields*)) fields))))
+
+(define (pressure h session-id)
+  "What the session's next request will carry, and the window it is measured against
+   (protocol.md §Context pressure). A backend with no reading, or a reading that does not
+   carry the fields the contract names, answers nothing."
+  (if (assq 'pressure (host-backend h))
+      (let ((reading (catch #t
+                      (lambda () ((backend-op h 'pressure) (session-id-value session-id)))
+                      (lambda (k . a) #f))))
+        (or (pressure-reading reading) '()))
+      '()))
+
+;; protocol.md §Usage: the totals the providers counted. `cache-read` and `output-speed` are
+;; the optional fields — a provider that never mentions a prompt cache contributes no
+;; `cache-read`, and a record with no completed call has no rate to measure; the answer
+;; carries neither rather than a zero for each.
+(define *usage-required-fields* '(prompt completion compactions))
+(define *usage-optional-fields* '(cache-read output-speed))
+
+(define (usage-totals v)
+  "V projected to the totals the contract defines, or #f when a field it names is missing.
+
+   `cache-read` and `output-speed` pass through when present and are dropped when absent: a
+   total of zero for a field nobody counted, or a rate measured over nothing, would claim
+   something the deployment did not."
+  (and (list? v)
+       (let* ((required (filter (lambda (p) (memq (car p) *usage-required-fields*)) v))
+              (optional (filter (lambda (p) (memq (car p) *usage-optional-fields*)) v)))
+         (and (= (length required) (length *usage-required-fields*))
+              (append required optional)))))
+
+(define (usage h session-id)
+  "What the session's calls cost, as the providers counted (protocol.md §Usage). A backend
+   that carries no usage accounting answers nothing: there is nothing to sum, and zeroes
+   would look like a measurement."
+  (if (assq 'usage (host-backend h))
+      (let ((totals (catch #t
+                     (lambda () ((backend-op h 'usage) (session-id-value session-id)))
+                     (lambda (k . a) #f))))
+        (or (usage-totals totals) '()))
+      '()))
+
+;; protocol.md §Queue: what is waiting in the session's inbox, read as it stands. Each item is
+;; a mode paired with its text — the two modes that wait are `queue` and `steer`, and a caller
+;; learns from the pair not only what is waiting but what happens when it is taken.
+(define (queue h session-id)
+  "What is waiting in the session's inbox, oldest first (protocol.md §Queue). A backend that
+   keeps no inbox, or a session with no run, answers an empty list: nothing is waiting because
+   nothing was submitted."
+  (if (assq 'queue (host-backend h))
+      (let ((waiting (catch #t
+                     (lambda () ((backend-op h 'queue) (session-id-value session-id)))
+                     (lambda (k . a) #f))))
+        (if (list? waiting)
+            (list (cons 'items
+                        (filter (lambda (item)
+                                  (and (pair? item) (memq (car item) '(queue steer))
+                                       (string? (cdr item))))
+                                waiting)))
+            '()))
+      '()))
+
+;; protocol.md §Jobs: the background jobs the session owns, read as they stand. The answer is
+;; the jobs component's roster (jobs.md §Listing) — the owner is a label on the registry, not
+;; an entry in the record, so this is not a projection of the record.
+(define (jobs-reading h session-id)
+  "The jobs this session owns, newest first (protocol.md §Jobs). A backend that keeps no jobs,
+   or a session that started none, answers an empty list: nothing is running because nothing
+   was submitted."
+  (if (assq 'jobs (host-backend h))
+      (let ((rows (catch #t
+                    (lambda () ((backend-op h 'jobs) (session-id-value session-id)))
+                    (lambda (k . a) #f))))
+        (if (list? rows)
+            (list (cons 'items (filter job-row? rows)))
+            '()))
+      '()))
+
+(define (job-row? row)
+  "One job as the wire carries it: an identity, a label and a state, with the outcome once it
+   has finished (protocol.md §Jobs)."
+  (and (pair? row)
+       (assq 'id row)
+       (assq 'label row)
+       (memq (cdr (assq 'state row)) '(running finished))))
+
 (define (config-describe h)
   "The deployment's configuration, as the data a surface shows (protocol.md §Configuration).
 
@@ -861,6 +961,35 @@ default is used."
                      (if (memq 'models (map car (source)))
                          (catch #t (lambda () ((op 'models))) (lambda (k . a) '()))
                          '())))
+     ;; protocol.md §Context pressure: the source carries the reading when it can compute one
+     ;; (the token meter does); a source with no reading answers nothing rather than a number
+     ;; measured against a limit that is not there.
+     (cons 'pressure (lambda (id)
+                       (let ((s (session-of id)))
+                         (if (and s (memq 'pressure (map car (source))))
+                             (catch #t (lambda () ((op 'pressure) s)) (lambda (k . a) '()))
+                             '()))))
+     ;; protocol.md §Usage: what the session's calls cost. A source that carries no usage
+     ;; accounting answers nothing — there is nothing to sum.
+     (cons 'usage (lambda (id)
+                    (let ((s (session-of id)))
+                      (if (and s (memq 'usage (map car (source))))
+                          (catch #t (lambda () ((op 'usage) s)) (lambda (k . a) '()))
+                          '()))))
+     ;; protocol.md §Queue: what is waiting in the session's inbox. A source that keeps no
+     ;; inbox answers nothing — an empty list, not an error.
+     (cons 'queue (lambda (id)
+                    (let ((s (session-of id)))
+                      (if (and s (memq 'queue (map car (source))))
+                          (catch #t (lambda () ((op 'queue) s)) (lambda (k . a) '()))
+                          '()))))
+     ;; protocol.md §Jobs: the background jobs this session owns. A source that keeps none
+     ;; answers nothing — an empty list, not an error.
+     (cons 'jobs (lambda (id)
+                   (let ((s (session-of id)))
+                     (if (and s (memq 'jobs (map car (source))))
+                         (catch #t (lambda () ((op 'jobs) s)) (lambda (k . a) '()))
+                         '()))))
      ;; protocol.md §Configuration: the deployment's configuration as data. A source that does
      ;; not carry one answers (): nothing to describe, not an error.
      (cons 'config-describe (lambda ()
@@ -891,6 +1020,11 @@ default is used."
         (cons 'history (lambda (session-id cursor limit order)
                          (history host session-id cursor limit order)))
         (cons 'models (lambda () (models host)))
+        ;; protocol.md §Context pressure: the reading, or nothing when the backend has none.
+        (cons 'pressure (lambda (session-id) (pressure host session-id)))
+        (cons 'usage (lambda (session-id) (usage host session-id)))
+        (cons 'queue (lambda (session-id) (queue host session-id)))
+        (cons 'jobs (lambda (session-id) (jobs-reading host session-id)))
         (cons 'config-describe (lambda () (config-describe host)))
         (cons 'config-set (lambda (component field value) (config-set host component field value)))
         (cons 'host host)))
