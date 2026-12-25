@@ -404,6 +404,10 @@ name, kebab-case: `session-prompt` for a method the document names `session/prom
    ((string=? method "session-history")
     (wire (history host (sid params) (param params "cursor" #f)
                    (param params "limit" 100) (param params "order" 'latest))))
+   ((string=? method "session-trajectory")
+    ;; protocol.md §Trajectory: the record's own entries — the ledger, not the projection.
+    (wire (trajectory host (sid params) (param params "cursor" #f)
+                      (param params "limit" 100) (param params "order" 'latest))))
    ((string=? method "session-prompt")
     (let* ((session (sid params))
            (text (param params "text" ""))
@@ -423,6 +427,10 @@ name, kebab-case: `session-prompt` for a method the document names `session/prom
     (wire (session-summaries host (list-sessions host 'protocol #t))))
    ((string=? method "session-models")
     (wire (models host)))
+   ((string=? method "skills-catalogue")
+    ;; protocol.md §Skills: the skills the deployment offers, or an empty list when it
+    ;; offers none.
+    (wire (skills-catalogue host)))
    ((string=? method "session-pressure")
     ;; protocol.md §Context pressure: the reading, or nothing when the deployment has none.
     (wire (pressure host (sid params))))

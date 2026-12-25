@@ -826,6 +826,70 @@
     (catch #t (lambda () (history h (ensure-session h 'acp "k") #f 10 'random) #f)
            (lambda (k . a) #t))))
 
+;;; ---------------------------------------------------------------------------
+;;; session-trajectory (protocol.md §Trajectory)
+;;; ---------------------------------------------------------------------------
+
+(check-that "trajectory takes a cursor, a limit capped at 500, and an order"
+  ;; protocol.md §Trajectory: same paging rules as history — cursor opaque, limit capped at
+  ;; 500, order latest or oldest.
+  (let* ((seen '())
+         (h (make-protocol-host
+             #:backend (list (cons 'open (lambda (s) 'sess-1))
+                             (cons 'live? (lambda (id) #t))
+                             (cons 'trajectory (lambda (id cursor limit order)
+                                                 (set! seen (list id cursor limit order))
+                                                 (list (cons 'items (vector))
+                                                       (cons 'cursor #f)
+                                                       (cons 'has_more #f)
+                                                       (cons 'reset #f))))
+                             (cons 'prompt (lambda (a b c) 'done))
+                             (cons 'cancel (lambda (a) 'cancelled))
+                             (cons 'close (lambda (a) 'closed))
+                             (cons 'delete (lambda (a) #t))
+                             (cons 'select-model (lambda (a b c d) #t))))))
+    (trajectory h (ensure-session h 'acp "k") #f 999 'latest)
+    (and (equal? (caddr seen) 500)
+         (eq? (cadddr seen) 'latest)
+         (eq? (cadr seen) #f))))
+
+(check-that "trajectory answers every entry the record holds, including the kinds the projection passes over"
+  ;; protocol.md §Trajectory: a `usage` entry, a `todo` snapshot and a `plugin:` entry are the
+  ;; record's own facts; the trajectory is where they are read back.
+  (let* ((rows (vector '((id . "e1") (time . 1700000000) (kind . "task")
+                         (producer . "user") (content . "index the repo"))
+                       '((id . "e2") (time . 1700000001) (kind . "usage")
+                         (producer . "provider") (content . ((prompt . 100))))
+                       '((id . "e3") (time . 1700000002) (kind . "plugin:jobs/running")
+                         (producer . "system") (content . "one"))))
+         (h (make-protocol-host
+             #:backend (list (cons 'open (lambda (s) 'sess-1))
+                             (cons 'live? (lambda (id) #t))
+                             (cons 'trajectory (lambda (id cursor limit order)
+                                                 (list (cons 'items rows)
+                                                       (cons 'cursor #f)
+                                                       (cons 'has_more #f)
+                                                       (cons 'reset #f))))
+                             (cons 'prompt (lambda (a b c) 'done))
+                             (cons 'cancel (lambda (a) 'cancelled))
+                             (cons 'close (lambda (a) 'closed))
+                             (cons 'delete (lambda (a) #t))
+                             (cons 'select-model (lambda (a b c d) #t))))))
+    (equal? (cdr (assq 'items (trajectory h (ensure-session h 'acp "k") #f 100 'oldest)))
+            rows)))
+
+(check-that "a backend with no record answers an empty trajectory page, not an error"
+  (let ((h (make-protocol-host
+            #:backend (list (cons 'open (lambda (s) 'sess-1))
+                            (cons 'live? (lambda (id) #t))
+                            (cons 'prompt (lambda (a b c) 'done))
+                            (cons 'cancel (lambda (a) 'cancelled))
+                            (cons 'close (lambda (a) 'closed))
+                            (cons 'delete (lambda (a) #t))
+                            (cons 'select-model (lambda (a b c d) #t))))))
+    (equal? (trajectory h (ensure-session h 'acp "k") #f 100 'oldest)
+            (list (cons 'items (vector)) (cons 'cursor #f) (cons 'has_more #f) (cons 'reset #f)))))
+
 (check-that "select-model needs a provider and a model; reasoning is optional"
   (let* ((asked '())
          (h (make-protocol-host
@@ -885,6 +949,49 @@
                                 (cons 'select-model (lambda (a b c d) #t))))))
     (and (equal? (models h) '(((id . "m1"))))
          (equal? (models bare) '()))))
+
+;;; ---------------------------------------------------------------------------
+;;; skills-catalogue (protocol.md §Skills)
+;;; ---------------------------------------------------------------------------
+
+(check-that "skills-catalogue answers the deployment's skills, and an empty list when it offers none"
+  ;; protocol.md §Skills: the catalogue is the deployment's, not a session's — it takes no
+  ;; session — and a deployment that registers no provider answers an empty list.
+  (let* ((entries '(((name . "deploy") (summary . "how a release is cut"))
+                    ((name . "review") (summary . "how a diff is read"))))
+         (h (make-protocol-host
+             #:backend (list (cons 'open (lambda (s) 'sess-1))
+                             (cons 'live? (lambda (id) #t))
+                             (cons 'skills (lambda () entries))
+                             (cons 'prompt (lambda (a b c) 'done))
+                             (cons 'cancel (lambda (a) 'cancelled))
+                             (cons 'close (lambda (a) 'closed))
+                             (cons 'delete (lambda (a) #t)))))
+         (bare (make-protocol-host
+                #:backend (list (cons 'open (lambda (s) 'sess-1))
+                                (cons 'live? (lambda (id) #t))
+                                (cons 'prompt (lambda (a b c) 'done))
+                                (cons 'cancel (lambda (a) 'cancelled))
+                                (cons 'close (lambda (a) 'closed))
+                                (cons 'delete (lambda (a) #t))))))
+    (and (equal? (skills-catalogue h) (list (cons 'items entries)))
+         (equal? (skills-catalogue bare) '((items))))))
+
+(check-that "a skill entry with no summary is not carried on the wire"
+  ;; protocol.md §Skills: an entry is a name and a summary. A backend that answers something
+  ;; else has not answered a skill, and the reading does not pass it on.
+  (let* ((entries '(((name . "deploy") (summary . "how a release is cut"))
+                    ((name . "nameless"))))
+         (h (make-protocol-host
+             #:backend (list (cons 'open (lambda (s) 'sess-1))
+                             (cons 'live? (lambda (id) #t))
+                             (cons 'skills (lambda () entries))
+                             (cons 'prompt (lambda (a b c) 'done))
+                             (cons 'cancel (lambda (a) 'cancelled))
+                             (cons 'close (lambda (a) 'closed))
+                             (cons 'delete (lambda (a) #t))))))
+    (equal? (cdr (assq 'items (skills-catalogue h)))
+            '(((name . "deploy") (summary . "how a release is cut"))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; session/pressure (protocol.md §Context pressure)

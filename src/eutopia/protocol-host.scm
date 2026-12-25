@@ -12,7 +12,8 @@
   #:use-module (eutopia cordis)
   #:export (make-protocol-host host-restart
             ensure-session new-session prompt cancel close-session list-sessions
-            delete-session rewind fork select-model history models pressure usage queue jobs-reading
+            delete-session rewind fork select-model history trajectory models pressure usage queue jobs-reading
+            skills-catalogue
             config-describe config-set
             host-mapping mapping-internal mapping-created mapping-activity
             host-session-live?
@@ -676,6 +677,20 @@ is capped at 500; ORDER is `latest` (the default) or `oldest`. A stale cursor an
       ((backend-op h 'models))
       '()))
 
+;; protocol.md §Trajectory: one page of the record's own entries — the ledger, not the
+;; projection. Same paging rules as history (cursor opaque, limit capped at 500, order latest
+;; or oldest), and a backend that carries no record answers an empty page rather than an error.
+(define (trajectory h session-id cursor limit order)
+  "One page of the record's own entries. CURSOR is opaque; LIMIT defaults to 100 and is capped
+   at 500; ORDER is `latest` (the default) or `oldest`. A stale cursor answers `reset`."
+  (let ((cap (min (or limit 100) 500))
+        (ord (or order 'latest)))
+    (unless (memq ord '(latest oldest))
+      (error "protocol-host: trajectory order is latest or oldest" ord))
+    (if (assq 'trajectory (host-backend h))
+        ((backend-op h 'trajectory) (session-id-value session-id) cursor cap ord)
+        (list (cons 'items (vector)) (cons 'cursor #f) (cons 'has_more #f) (cons 'reset #f)))))
+
 ;;; protocol.md §Context pressure: the reading is the backend's, and a backend that carries
 ;;; none answers nothing. The reading is projected to the four fields the contract names: a
 ;;; meter also reports `positions` for the compaction policy, and that is the deployment's
@@ -775,6 +790,27 @@ is capped at 500; ORDER is `latest` (the default) or `oldest`. A stale cursor an
        (assq 'id row)
        (assq 'label row)
        (memq (cdr (assq 'state row)) '(running finished))))
+
+;; protocol.md §Skills: the skills the deployment offers, as name and summary. The catalogue
+;; is the deployment's, not a session's — the method takes no session — and a deployment that
+;; registers no provider answers an empty list rather than an error.
+(define (skills-catalogue h)
+  "The skills the deployment offers (protocol.md §Skills). Each entry is a name and the
+   summary the model reads before deciding whether to load it; a body is not in the catalogue."
+  (if (assq 'skills (host-backend h))
+      (let ((entries (catch #t
+                      (lambda () ((backend-op h 'skills)))
+                      (lambda (k . a) #f))))
+        (if (list? entries)
+            (list (cons 'items (filter skill-entry? entries)))
+            (list (cons 'items '()))))
+      (list (cons 'items '()))))
+
+(define (skill-entry? entry)
+  "One skill as the wire carries it: a name and a summary (protocol.md §Skills)."
+  (and (pair? entry)
+       (assq 'name entry)
+       (assq 'summary entry)))
 
 (define (config-describe h)
   "The deployment's configuration, as the data a surface shows (protocol.md §Configuration).
@@ -944,6 +980,17 @@ default is used."
                             ((op 'history) s cursor limit order)
                             (list (cons 'items '()) (cons 'cursor #f)
                                   (cons 'has_more #f) (cons 'reset #f))))))
+     (cons 'trajectory (lambda (id cursor limit order)
+                         ;; protocol.md §Trajectory: the record's own entries. A source that
+                         ;; keeps no record answers an empty page, not an error.
+                         (let ((s (session-of id)))
+                           (if (and s (memq 'trajectory (map car (source))))
+                               (catch #t (lambda () ((op 'trajectory) s cursor limit order))
+                                        (lambda (k . a)
+                                          (list (cons 'items (vector)) (cons 'cursor #f)
+                                                (cons 'has_more #f) (cons 'reset #f))))
+                               (list (cons 'items (vector)) (cons 'cursor #f)
+                                     (cons 'has_more #f) (cons 'reset #f))))))
      (cons 'fork (lambda (id at)
                    (let ((s (session-of id)))
                      (if (and s (memq 'fork (map car (source))))
@@ -960,6 +1007,13 @@ default is used."
                      ;; does not is a deployment that offers none.
                      (if (memq 'models (map car (source)))
                          (catch #t (lambda () ((op 'models))) (lambda (k . a) '()))
+                         '())))
+     (cons 'skills (lambda ()
+                     ;; protocol.md §Skills: the source the program provides carries the
+                     ;; deployment's skill catalogue; a source that does not is a deployment
+                     ;; that offers none — an empty list, not an error.
+                     (if (memq 'skills (map car (source)))
+                         (catch #t (lambda () ((op 'skills))) (lambda (k . a) '()))
                          '())))
      ;; protocol.md §Context pressure: the source carries the reading when it can compute one
      ;; (the token meter does); a source with no reading answers nothing rather than a number
@@ -1019,7 +1073,10 @@ default is used."
         (cons 'rewind (lambda (protocol external at text) (rewind host protocol external at text)))
         (cons 'history (lambda (session-id cursor limit order)
                          (history host session-id cursor limit order)))
+        (cons 'trajectory (lambda (session-id cursor limit order)
+                            (trajectory host session-id cursor limit order)))
         (cons 'models (lambda () (models host)))
+        (cons 'skills-catalogue (lambda () (skills-catalogue host)))
         ;; protocol.md §Context pressure: the reading, or nothing when the backend has none.
         (cons 'pressure (lambda (session-id) (pressure host session-id)))
         (cons 'usage (lambda (session-id) (usage host session-id)))
