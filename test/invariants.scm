@@ -1603,11 +1603,11 @@
 
 (check-that "a hello states the build's version when the build supplied one"
   (let ()
-    (setenv "EUTOPIA_RELEASE" "0.6.0")
+    (setenv "EUTOPIA_RELEASE" "0.5.0")
     (setenv "EUTOPIA_COMMIT" "a01e030")
     (setenv "EUTOPIA_DIRTY" "true")
     (let ((text (hello-text)))
-      (and (if (string-contains text "<release>0.6.0</release>") #t #f)
+      (and (if (string-contains text "<release>0.5.0</release>") #t #f)
            (if (string-contains text "<commit>a01e030</commit>") #t #f)
            (if (string-contains text "<dirty>true</dirty>") #t #f)))))
 
