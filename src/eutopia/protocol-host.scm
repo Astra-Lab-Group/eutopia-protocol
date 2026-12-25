@@ -13,7 +13,7 @@
   #:export (make-protocol-host host-restart
             ensure-session new-session prompt cancel close-session list-sessions
             delete-session rewind fork select-model history trajectory models pressure usage queue jobs-reading
-            skills-catalogue mcp-servers project-list project-create project-move project-row-of
+            skills-catalogue mcp-servers schedule-list project-list project-create project-move project-row-of
             mapping-affiliation
             config-describe config-set
             host-mapping mapping-internal mapping-created mapping-activity
@@ -1019,6 +1019,26 @@ is capped at 500; ORDER is `latest` (the default) or `oldest`. A stale cursor an
            (cons 'resources (if (list? resources) resources '()))
            (cons 'connected (and connected? #t))))))
 
+;; protocol.md §Schedules: the schedules the deployment declares. A schedule knows when, not
+;; what: it carries the work's names and no procedure. A deployment that declares none
+;; answers an empty list rather than an error.
+(define (schedule-list h)
+  "The schedules the deployment declares (protocol.md §Schedules). Each carries when it is due
+   and the names of the work it starts."
+  (if (assq 'schedules (host-backend h))
+      (let ((rows (catch #t (lambda () ((backend-op h 'schedules))) (lambda (k . a) #f))))
+        (if (list? rows)
+            (list (cons 'items (list->vector (filter schedule-row? rows))))
+            (list (cons 'items (vector)))))
+      (list (cons 'items (vector)))))
+
+(define (schedule-row? row)
+  "One schedule as the wire carries it: when it is due, and the work names it starts."
+  (and (pair? row)
+       (assq 'kind row)
+       (assq 'when row)
+       (assq 'work row)))
+
 (define (config-describe h)
   "The deployment's configuration, as the data a surface shows (protocol.md §Configuration).
 
@@ -1231,6 +1251,11 @@ default is used."
                             (if (memq 'mcp-connected (map car (source)))
                                 (catch #t (lambda () ((op 'mcp-connected))) (lambda (k . a) '()))
                                 '())))
+     (cons 'schedules (lambda ()
+                        ;; protocol.md §Schedules: the schedules the deployment declares.
+                        (if (memq 'schedules (map car (source)))
+                            (catch #t (lambda () ((op 'schedules))) (lambda (k . a) '()))
+                            '())))
      ;; protocol.md §Context pressure: the source carries the reading when it can compute one
      ;; (the token meter does); a source with no reading answers nothing rather than a number
      ;; measured against a limit that is not there.
@@ -1294,6 +1319,7 @@ default is used."
         (cons 'models (lambda () (models host)))
         (cons 'skills-catalogue (lambda () (skills-catalogue host)))
         (cons 'mcp-servers (lambda () (mcp-servers host)))
+        (cons 'schedule-list (lambda () (schedule-list host)))
         ;; protocol.md §Projects: the roster, the creation, and the move. A project is an
         ;; entity of its own; a session belongs to one by a relation.
         (cons 'project-list (lambda () (project-list host)))

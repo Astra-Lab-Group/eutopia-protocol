@@ -1053,6 +1053,55 @@
            (not (assq 'url row))))))
 
 ;;; ---------------------------------------------------------------------------
+;;; schedule-list (protocol.md §Schedules)
+;;; ---------------------------------------------------------------------------
+
+(check-that "schedule-list answers the schedules the deployment declares, and an empty list when it names none"
+  ;; protocol.md §Schedules: the roster is the deployment's, not a session's, and a deployment
+  ;; that declares no schedule answers an empty list.
+  (let* ((rows '(((kind . at) (when . 1700000000) (work "nightly"))
+                 ((kind . after) (when . 3600) (work "sweep" "prune"))))
+         (h (make-protocol-host
+             #:backend (list (cons 'open (lambda (s) 'sess-1))
+                             (cons 'live? (lambda (id) #t))
+                             (cons 'schedules (lambda () rows))
+                             (cons 'prompt (lambda (a b c) 'done))
+                             (cons 'cancel (lambda (a) 'cancelled))
+                             (cons 'close (lambda (a) 'closed))
+                             (cons 'delete (lambda (a) #t)))))
+         (bare (make-protocol-host
+                #:backend (list (cons 'open (lambda (s) 'sess-1))
+                                (cons 'live? (lambda (id) #t))
+                                (cons 'prompt (lambda (a b c) 'done))
+                                (cons 'cancel (lambda (a) 'cancelled))
+                                (cons 'close (lambda (a) 'closed))
+                                (cons 'delete (lambda (a) #t))))))
+    (let ((items (vector->list (cdr (assq 'items (schedule-list h))))))
+      (and (= (length items) 2)
+           (equal? (cdr (assq 'kind (car items))) 'at)
+           (equal? (cdr (assq 'when (car items))) 1700000000)
+           (equal? (cdr (assq 'work (car items))) '("nightly"))
+           (equal? (cdr (assq 'work (cadr items))) '("sweep" "prune"))
+           (equal? (schedule-list bare) (list (cons 'items (vector))))))))
+
+(check-that "an entry that is not a schedule is not carried on the wire"
+  ;; protocol.md §Schedules: an entry the config holds that is not a schedule value is left
+  ;; out rather than shown as a row with holes.
+  (let* ((rows '(((kind . at) (when . 1) (work "good"))
+                 ((kind . at) (when . 2))
+                 ((when . 3) (work "no kind"))))
+         (h (make-protocol-host
+             #:backend (list (cons 'open (lambda (s) 'sess-1))
+                             (cons 'live? (lambda (id) #t))
+                             (cons 'schedules (lambda () rows))
+                             (cons 'prompt (lambda (a b c) 'done))
+                             (cons 'cancel (lambda (a) 'cancelled))
+                             (cons 'close (lambda (a) 'closed))
+                             (cons 'delete (lambda (a) #t))))))
+    (equal? (vector->list (cdr (assq 'items (schedule-list h))))
+            '(((kind . at) (when . 1) (work "good"))))))
+
+;;; ---------------------------------------------------------------------------
 ;;; Projects (protocol.md §Projects)
 ;;; ---------------------------------------------------------------------------
 

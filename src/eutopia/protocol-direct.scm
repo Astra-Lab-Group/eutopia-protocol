@@ -443,6 +443,10 @@ name, kebab-case: `session-prompt` for a method the document names `session/prom
     ;; protocol.md §MCP servers: the servers the deployment declares, or an empty list when
     ;; it declares none.
     (wire (mcp-servers host)))
+   ((string=? method "schedule-list")
+    ;; protocol.md §Schedules: the schedules the deployment declares, or an empty list when it
+    ;; declares none.
+    (wire (schedule-list host)))
    ((string=? method "project-list")
     ;; protocol.md §Projects: the roster, in creation order.
     (wire (project-list host)))
