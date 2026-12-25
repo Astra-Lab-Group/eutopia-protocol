@@ -13,7 +13,7 @@
   #:export (make-protocol-host host-restart
             ensure-session new-session prompt cancel close-session list-sessions
             delete-session rewind fork select-model history trajectory models pressure usage queue jobs-reading
-            skills-catalogue
+            skills-catalogue mcp-servers
             config-describe config-set
             host-mapping mapping-internal mapping-created mapping-activity
             host-session-live?
@@ -759,11 +759,15 @@ is capped at 500; ORDER is `latest` (the default) or `oldest`. A stale cursor an
                      (lambda () ((backend-op h 'queue) (session-id-value session-id)))
                      (lambda (k . a) #f))))
         (if (list? waiting)
+            ;; vector: wire-object unwraps a one-element list as the field's value itself, so
+            ;; a single queued item would arrive flattened into the parent element. A vector
+            ;; is always written as repeated <item> children, one or many.
             (list (cons 'items
-                        (filter (lambda (item)
-                                  (and (pair? item) (memq (car item) '(queue steer))
-                                       (string? (cdr item))))
-                                waiting)))
+                        (list->vector
+                         (filter (lambda (item)
+                                   (and (pair? item) (memq (car item) '(queue steer))
+                                        (string? (cdr item))))
+                                 waiting))))
             '()))
       '()))
 
@@ -779,9 +783,9 @@ is capped at 500; ORDER is `latest` (the default) or `oldest`. A stale cursor an
                     (lambda () ((backend-op h 'jobs) (session-id-value session-id)))
                     (lambda (k . a) #f))))
         (if (list? rows)
-            (list (cons 'items (filter job-row? rows)))
-            '()))
-      '()))
+            (list (cons 'items (list->vector (filter job-row? rows))))
+            (list (cons 'items (vector)))))
+      (list (cons 'items (vector)))))
 
 (define (job-row? row)
   "One job as the wire carries it: an identity, a label and a state, with the outcome once it
@@ -802,15 +806,69 @@ is capped at 500; ORDER is `latest` (the default) or `oldest`. A stale cursor an
                       (lambda () ((backend-op h 'skills)))
                       (lambda (k . a) #f))))
         (if (list? entries)
-            (list (cons 'items (filter skill-entry? entries)))
-            (list (cons 'items '()))))
-      (list (cons 'items '()))))
+            (list (cons 'items (list->vector (filter skill-entry? entries))))
+            (list (cons 'items (vector)))))
+      (list (cons 'items (vector)))))
 
 (define (skill-entry? entry)
   "One skill as the wire carries it: a name and a summary (protocol.md §Skills)."
   (and (pair? entry)
        (assq 'name entry)
        (assq 'summary entry)))
+
+;; protocol.md §MCP servers: the servers the deployment declares, each with the name its tools
+;; are namespaced under, its transport, where it is, what it offers, and whether it is
+;; registered against the registry right now. Declared and connected are two different facts;
+;; the roster says both rather than folding them together.
+(define (mcp-servers h)
+  "The MCP servers the deployment declares (protocol.md §MCP servers). A deployment that names
+   no server answers an empty list rather than an error."
+  (if (assq 'mcp (host-backend h))
+      (let ((servers (catch #t (lambda () ((backend-op h 'mcp))) (lambda (k . a) #f)))
+            (live (catch #t (lambda () ((backend-op h 'mcp-connected))) (lambda (k . a) '()))))
+        (if (list? servers)
+            (list (cons 'items
+                        (list->vector
+                         (map (lambda (c) (mcp-row c (and (list? live) (memq (mcp-name c) live))))
+                              (filter mcp-connection? servers)))))
+            (list (cons 'items (vector)))))
+      (list (cons 'items (vector)))))
+
+(define (mcp-name c)
+  (mcp-field c 'name))
+
+(define (mcp-connection? c)
+  "A connection value: a tagged list carrying at least a name and a transport."
+  (and (pair? c) (eq? (car c) 'mcp-connection)
+       (assq 'name (cdr c)) (assq 'transport (cdr c))))
+
+(define (mcp-field c key)
+  "KEY's value in connection C. A field may be written `(key . value)` or `(key value)`;
+   both read back the same, as everywhere else a value reaches this layer from a document."
+  (let ((p (and (list? (cdr c)) (assq key (cdr c)))))
+    (cond ((not p) #f)
+          ((null? (cdr p)) #t)
+          ((not (pair? (cdr p))) (cdr p))
+          ((null? (cddr p)) (cadr p))
+          (else (cdr p)))))
+
+(define (mcp-row c connected?)
+  "One connection as the wire carries it (protocol.md §MCP servers)."
+  (let ((tools (mcp-field c 'tools))
+        (resources (mcp-field c 'resources)))
+    (append
+     (list (cons 'name (let ((n (mcp-field c 'name))) (if (symbol? n) (symbol->string n) n)))
+           (cons 'transport (let ((t (mcp-field c 'transport))) (if (symbol? t) (symbol->string t) t))))
+     (let ((url (mcp-field c 'url)))
+       (if url (list (cons 'url url)) '()))
+     (list (cons 'tools (if (list? tools)
+                            (map (lambda (t) (if (pair? t)
+                                                 (let ((n (car t))) (if (symbol? n) (symbol->string n) n))
+                                                 t))
+                                 tools)
+                            '()))
+           (cons 'resources (if (list? resources) resources '()))
+           (cons 'connected (and connected? #t))))))
 
 (define (config-describe h)
   "The deployment's configuration, as the data a surface shows (protocol.md §Configuration).
@@ -1015,6 +1073,15 @@ default is used."
                      (if (memq 'skills (map car (source)))
                          (catch #t (lambda () ((op 'skills))) (lambda (k . a) '()))
                          '())))
+     (cons 'mcp (lambda ()
+                  ;; protocol.md §MCP servers: the servers the deployment declares.
+                  (if (memq 'mcp (map car (source)))
+                      (catch #t (lambda () ((op 'mcp))) (lambda (k . a) '()))
+                      '())))
+     (cons 'mcp-connected (lambda ()
+                            (if (memq 'mcp-connected (map car (source)))
+                                (catch #t (lambda () ((op 'mcp-connected))) (lambda (k . a) '()))
+                                '())))
      ;; protocol.md §Context pressure: the source carries the reading when it can compute one
      ;; (the token meter does); a source with no reading answers nothing rather than a number
      ;; measured against a limit that is not there.
@@ -1077,6 +1144,7 @@ default is used."
                             (trajectory host session-id cursor limit order)))
         (cons 'models (lambda () (models host)))
         (cons 'skills-catalogue (lambda () (skills-catalogue host)))
+        (cons 'mcp-servers (lambda () (mcp-servers host)))
         ;; protocol.md §Context pressure: the reading, or nothing when the backend has none.
         (cons 'pressure (lambda (session-id) (pressure host session-id)))
         (cons 'usage (lambda (session-id) (usage host session-id)))

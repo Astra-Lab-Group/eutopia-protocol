@@ -431,6 +431,10 @@ name, kebab-case: `session-prompt` for a method the document names `session/prom
     ;; protocol.md §Skills: the skills the deployment offers, or an empty list when it
     ;; offers none.
     (wire (skills-catalogue host)))
+   ((string=? method "mcp-servers")
+    ;; protocol.md §MCP servers: the servers the deployment declares, or an empty list when
+    ;; it declares none.
+    (wire (mcp-servers host)))
    ((string=? method "session-pressure")
     ;; protocol.md §Context pressure: the reading, or nothing when the deployment has none.
     (wire (pressure host (sid params))))

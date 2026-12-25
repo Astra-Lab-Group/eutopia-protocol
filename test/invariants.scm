@@ -974,8 +974,8 @@
                                 (cons 'cancel (lambda (a) 'cancelled))
                                 (cons 'close (lambda (a) 'closed))
                                 (cons 'delete (lambda (a) #t))))))
-    (and (equal? (skills-catalogue h) (list (cons 'items entries)))
-         (equal? (skills-catalogue bare) '((items))))))
+    (and (equal? (vector->list (cdr (assq 'items (skills-catalogue h)))) entries)
+         (equal? (vector->list (cdr (assq 'items (skills-catalogue bare)))) '()))))
 
 (check-that "a skill entry with no summary is not carried on the wire"
   ;; protocol.md §Skills: an entry is a name and a summary. A backend that answers something
@@ -990,8 +990,66 @@
                              (cons 'cancel (lambda (a) 'cancelled))
                              (cons 'close (lambda (a) 'closed))
                              (cons 'delete (lambda (a) #t))))))
-    (equal? (cdr (assq 'items (skills-catalogue h)))
+    (equal? (vector->list (cdr (assq 'items (skills-catalogue h))))
             '(((name . "deploy") (summary . "how a release is cut"))))))
+
+;;; ---------------------------------------------------------------------------
+;;; mcp-servers (protocol.md §MCP servers)
+;;; ---------------------------------------------------------------------------
+
+(check-that "mcp-servers answers the servers the deployment declares, and an empty list when it names none"
+  ;; protocol.md §MCP servers: the roster is the deployment's, not a session's — it takes no
+  ;; session — and a deployment that names no server answers an empty list.
+  (let* ((conns (list (list 'mcp-connection (list 'name 'docs) (list 'transport 'stdio)
+                            (list 'url #f) (list 'tools '((search . d) (read . d)))
+                            (list 'resources '("file:///a.md")))
+                      (list 'mcp-connection (list 'name 'search) (list 'transport 'http)
+                            (list 'url "http://x") (list 'tools '()) (list 'resources '()))))
+         (h (make-protocol-host
+             #:backend (list (cons 'open (lambda (s) 'sess-1))
+                             (cons 'live? (lambda (id) #t))
+                             (cons 'mcp (lambda () conns))
+                             (cons 'mcp-connected (lambda () '(docs)))
+                             (cons 'prompt (lambda (a b c) 'done))
+                             (cons 'cancel (lambda (a) 'cancelled))
+                             (cons 'close (lambda (a) 'closed))
+                             (cons 'delete (lambda (a) #t)))))
+         (bare (make-protocol-host
+                #:backend (list (cons 'open (lambda (s) 'sess-1))
+                                (cons 'live? (lambda (id) #t))
+                                (cons 'prompt (lambda (a b c) 'done))
+                                (cons 'cancel (lambda (a) 'cancelled))
+                                (cons 'close (lambda (a) 'closed))
+                                (cons 'delete (lambda (a) #t))))))
+    (let ((items (vector->list (cdr (assq 'items (mcp-servers h))))))
+      (and (= (length items) 2)
+           (equal? (cdr (assq 'name (car items))) "docs")
+           (equal? (cdr (assq 'transport (car items))) "stdio")
+           (equal? (cdr (assq 'tools (car items))) '("search" "read"))
+           (equal? (cdr (assq 'resources (car items))) '("file:///a.md"))
+           ;; docs is registered; search is declared and not connected — two different facts
+           (eq? (cdr (assq 'connected (car items))) #t)
+           (not (cdr (assq 'connected (cadr items))))
+           (equal? (cdr (assq 'url (cadr items))) "http://x")
+           (equal? (mcp-servers bare) (list (cons 'items (vector))))))))
+
+(check-that "a server with no declared tools or resources answers empty lists, not missing fields"
+  ;; protocol.md §MCP servers: a server that offers nothing is a server that offers nothing —
+  ;; the roster names the fields rather than leaving them out, so a surface reads one shape.
+  (let* ((conn (list 'mcp-connection (list 'name 'bare) (list 'transport 'stdio)))
+         (h (make-protocol-host
+             #:backend (list (cons 'open (lambda (s) 'sess-1))
+                             (cons 'live? (lambda (id) #t))
+                             (cons 'mcp (lambda () (list conn)))
+                             (cons 'prompt (lambda (a b c) 'done))
+                             (cons 'cancel (lambda (a) 'cancelled))
+                             (cons 'close (lambda (a) 'closed))
+                             (cons 'delete (lambda (a) #t))))))
+    (let ((row (vector-ref (cdr (assq 'items (mcp-servers h))) 0)))
+      (and (equal? (cdr (assq 'tools row)) '())
+           (equal? (cdr (assq 'resources row)) '())
+           (not (cdr (assq 'connected row)))
+           (not (assq 'url row))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; session/pressure (protocol.md §Context pressure)
@@ -1153,8 +1211,8 @@
                              (cons 'cancel (lambda (a) 'cancelled))
                              (cons 'close (lambda (a) 'closed))
                              (cons 'delete (lambda (a) #t))))))
-    (equal? (queue h (ensure-session h 'acp "k"))
-            (list (cons 'items waiting)))))
+    (equal? (vector->list (cdr (assq 'items (queue h (ensure-session h 'acp "k")))))
+            waiting)))
 
 (check-that "queue answers an empty list when nothing is waiting, not an error"
   ;; A session that has never run has no inbox: nothing is waiting because nothing was
@@ -1167,7 +1225,7 @@
                             (cons 'cancel (lambda (a) 'cancelled))
                             (cons 'close (lambda (a) 'closed))
                             (cons 'delete (lambda (a) #t))))))
-    (equal? (queue h (ensure-session h 'acp "k")) '((items)))))
+    (equal? (vector->list (cdr (assq 'items (queue h (ensure-session h 'acp "k"))))) '())))
 
 ;;; ---------------------------------------------------------------------------
 ;;; session/jobs (protocol.md §Jobs)
@@ -1187,8 +1245,8 @@
                              (cons 'cancel (lambda (a) 'cancelled))
                              (cons 'close (lambda (a) 'closed))
                              (cons 'delete (lambda (a) #t))))))
-    (equal? (jobs-reading h (ensure-session h 'acp "k"))
-            (list (cons 'items rows)))))
+    (equal? (vector->list (cdr (assq 'items (jobs-reading h (ensure-session h 'acp "k")))))
+            rows)))
 
 (check-that "jobs answers an empty list when the session started none, not an error"
   (let ((h (make-protocol-host
@@ -1199,7 +1257,7 @@
                             (cons 'cancel (lambda (a) 'cancelled))
                             (cons 'close (lambda (a) 'closed))
                             (cons 'delete (lambda (a) #t))))))
-    (equal? (jobs-reading h (ensure-session h 'acp "k")) '((items)))))
+    (equal? (vector->list (cdr (assq 'items (jobs-reading h (ensure-session h 'acp "k"))))) '())))
 
 (check-that "a job row missing its identity or label is not carried on the wire"
   ;; protocol.md §Jobs: a row is an identity, a label and a state. A backend that answers
@@ -1216,7 +1274,7 @@
                              (cons 'cancel (lambda (a) 'cancelled))
                              (cons 'close (lambda (a) 'closed))
                              (cons 'delete (lambda (a) #t))))))
-    (equal? (cdr (assq 'items (jobs-reading h (ensure-session h 'acp "k"))))
+    (equal? (vector->list (cdr (assq 'items (jobs-reading h (ensure-session h 'acp "k")))))
             '(((id . 1) (label . "good") (state . running))))))
 
 ;;; ---------------------------------------------------------------------------
