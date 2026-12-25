@@ -483,9 +483,12 @@ name, kebab-case: `session-prompt` for a method the document names `session/prom
     (let ((s (sid params)))
       (wire (fork host 'protocol (and s (session-id-value s)) (param params "at" #f)))))
    ((string=? method "session-rewind")
+    ;; protocol.md §Fork and rewind: `text` is optional. An absent one — and a blank one —
+    ;; means nothing is appended; the default here is #f so "the caller sent none" and
+    ;; "the caller sent a blank line" are the same fact rather than a trailing empty message.
     (let ((s (sid params)))
       (wire (rewind host 'protocol (and s (session-id-value s)) (param params "at" #f)
-                    (param params "text" "")))))
+                    (param params "text" #f)))))
    ((string=? method "config-describe")
     (wire (config-describe host)))
    ((string=? method "config-set")
