@@ -25,6 +25,7 @@
             direct-write-update direct-write-request direct-notifier
             direct-write-capability-refresh
             new-id id-valid? session-summaries
+            session-issue! session-resume session-revoke!
             protocol-direct-effect-body protocol-direct-service))
 
 (define (component-provides) '(eutopia-protocol-direct))
@@ -754,6 +755,49 @@ A notification carries no id: the client does not reply to one."
                 (if versions (list versions) '())
                 (list (cons 'capabilities (map (lambda (c) (list 'item c)) common)))))))
 
+;; A browser session, not a connection: a token the harness issued when an account was
+;; admitted, answering the same authorise decision on a later connection (protocol.md
+;; §Admission). The table belongs to the harness process, so a page reload — which is a new
+;; socket connection — resumes the account rather than asking for the password again.
+;;
+;; A module-level box with a lock, not a parameter: a threading parameter is bound per
+;; thread in Guile, so a table a login thread wrote would be empty in the thread a later
+;; connection runs on — the token would be issued and never found.
+(define *sessions* (list '()))
+(define *sessions-lock* (make-mutex))
+
+(define (sessions-box)
+  "The session table. A one-element list is the box: a parameter would be per-thread."
+  *sessions*)
+
+(define (session-issue! authorise)
+  "Register AUTHORISE under a fresh opaque token, and answer the token.
+
+   AUTHORISE is the decision the login produced: a procedure of (component field) answering
+   whether the account may write that field, or #f when the account may write nothing."
+  (let* ((hex "0123456789abcdef")
+         (token (let loop ((n 32) (acc '()))
+                  (if (zero? n)
+                      (list->string acc)
+                      (loop (- n 1) (cons (string-ref hex (random 16)) acc))))))
+    (with-mutex *sessions-lock*
+      (set-car! *sessions* (acons token authorise (car *sessions*))))
+    token))
+
+(define (session-resume token)
+  "The decision TOKEN was issued for, or #f when the token names no live session."
+  (and (string? token)
+       (with-mutex *sessions-lock*
+         (let ((p (assoc token (car *sessions*))))
+           (and p (cdr p))))))
+
+(define (session-revoke! token)
+  "Forget TOKEN. An unknown token is not an error: a session already gone cannot be revoked
+   twice."
+  (with-mutex *sessions-lock*
+    (set-car! *sessions* (filter (lambda (p) (not (equal? (car p) token))) (car *sessions*))))
+  #t)
+
 (define (admission-error code)
   (cons 'error (list (list 'code code) (list 'message code))))
 
@@ -768,9 +812,28 @@ as its attribute and a `<result>` or `<error>` child."
                           ((serving-login serving) (param params "username" #f)
                                                    (param params "password" #f)))))
           (if allow
-              (begin (set-serving-authorise! serving allow) (cons 'result "admitted"))
+              ;; protocol.md §Admission: the login answers the token, and the token is what
+              ;; a later connection resumes with. The decision stays bound to this
+              ;; connection as well (a client that never sends the token still works).
+              (begin (set-serving-authorise! serving allow)
+                     (cons 'result (session-issue! allow)))
               (admission-error "unauthenticated"))))
       (lambda _ (admission-error "unauthenticated"))))
+   ((string=? method "access-resume")
+    ;; protocol.md §Admission: a later connection resumes the account a live token was
+    ;; issued for, so a reload is not a logout. An unknown token is refused like a failed
+    ;; login, and the connection stays unauthenticated.
+    ;;
+    ;; A connection the interface server already resumed on `/events` is authenticated by
+    ;; the time the surface asks: answering "admitted" there is idempotent, so the surface
+    ;; can ask on every load rather than having to know who already authenticated it.
+    (cond
+     ((serving-authorise serving) (cons 'result "admitted"))
+     ((session-resume (param params "token" #f))
+      => (lambda (allow)
+           (set-serving-authorise! serving allow)
+           (cons 'result "admitted")))
+     (else (admission-error "unauthenticated"))))
    ((and (serving-login serving) (not (serving-authorise serving)))
     (admission-error "unauthenticated"))
    ((and (serving-login serving) (string=? method "config-set")
