@@ -455,6 +455,10 @@ name, kebab-case: `session-prompt` for a method the document names `session/prom
     ;; protocol.md §Schedules: the schedules the deployment declares, or an empty list when it
     ;; declares none.
     (wire (schedule-list host)))
+   ((string=? method "approval-preset")
+    ;; protocol.md §Approval: the approval preset the deployment runs, or an empty answer when
+    ;; it named none — an absence, not an error.
+    (wire (approval-preset host)))
    ((string=? method "project-list")
     ;; protocol.md §Projects: the roster, in creation order.
     (wire (project-list host)))

@@ -1135,6 +1135,48 @@
             '(((kind . at) (when . 1) (work "good"))))))
 
 ;;; ---------------------------------------------------------------------------
+;;; approval-preset (protocol.md §Approval)
+;;; ---------------------------------------------------------------------------
+
+(check-that "approval-preset answers the preset the deployment runs, and nothing when it named none"
+  ;; protocol.md §Approval: the preset is the deployment's property, not a session's, so it
+  ;; takes no session. Three answers are the contract — the preset in force, a backend that
+  ;; runs none, and a backend that answers no preset at all — because a surface must be able
+  ;; to tell "none in force" from a name nobody chose, and must never be handed a name it
+  ;; invented. Reading the backend rather than a constant is what the last two prove.
+  (let* ((base (list (cons 'open (lambda (s) 'sess-1))
+                     (cons 'live? (lambda (id) #t))
+                     (cons 'prompt (lambda (a b c) 'done))
+                     (cons 'cancel (lambda (a) 'cancelled))
+                     (cons 'close (lambda (a) 'closed))
+                     (cons 'delete (lambda (a) #t))))
+         (named (make-protocol-host
+                 #:backend (cons (cons 'approval-preset (lambda () 'smart-llm)) base)))
+         (unnamed (make-protocol-host
+                   #:backend (cons (cons 'approval-preset (lambda () #f)) base)))
+         (absent (make-protocol-host #:backend base)))
+    (and (equal? (approval-preset named) (list (cons 'preset "smart-llm")))
+         (equal? (approval-preset unnamed) '())
+         (equal? (approval-preset absent) '()))))
+
+(check-that "the session backend carries the source's approval preset through to the host"
+  ;; protocol.md §Approval: the preset travels from the program's source, through the backend
+  ;; the host is built on, to the wire. A backend built by hand does not exercise that path —
+  ;; which is how a preset the deployment named went unanswered while every other assertion
+  ;; about the answer passed: the answer layer was right and nothing fed it.
+  (let* ((make (lambda (source)
+                 (let ((ctx ((@ (eutopia cordis) root-context))))
+                   ((@ (eutopia cordis) ctx-provide) ctx 'sessions source)
+                   (make-protocol-host #:backend (make-session-backend-from-source ctx)))))
+         (named (make (list (cons 'open (lambda (id) 'sess))
+                            (cons 'live? (lambda (s) #t))
+                            (cons 'approval-preset (lambda () 'smart-jev)))))
+         (unnamed (make (list (cons 'open (lambda (id) 'sess))
+                              (cons 'live? (lambda (s) #t))))))
+    (and (equal? (approval-preset named) (list (cons 'preset "smart-jev")))
+         (equal? (approval-preset unnamed) '()))))
+
+;;; ---------------------------------------------------------------------------
 ;;; Projects (protocol.md §Projects)
 ;;; ---------------------------------------------------------------------------
 
