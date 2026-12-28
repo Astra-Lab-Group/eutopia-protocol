@@ -29,12 +29,12 @@ nothing.
 | attach, receive the event stream | nothing | allowed — any number of observers |
 | answer a `session/request` sent to the connection | nothing beyond being attached | allowed — see below |
 | `queue` a message | nothing — it is the next turn, not this one | allowed; it waits in the session's inbox |
-| `steer`, `inject`, `interrupt`, `cancel` | the turn claim | refused, with the holder named |
+| `steer`, `interrupt`, `cancel` | the turn claim | refused, with the holder named |
 | take the session over | an explicit act | the holder is demoted to observer and told |
 
 **Only `queue` crosses a claim.** It does not touch the running turn: the message is
-enqueued and becomes the next turn when the current one ends. `steer`, `inject`,
-`interrupt` and `cancel` all act on the turn in flight, so they need the claim. A queued
+enqueued and becomes the next turn when the current one ends. `steer`, `interrupt` and
+`cancel` all act on the turn in flight, so they need the claim. A queued
 message is taken in arrival order and the next turn is admitted under the claim of the
 connection that queued it.
 
@@ -80,7 +80,7 @@ the same turn.
 
 - Which clients may attach at all — that is access's question, and it is answered before a
   session is reached.
-- How a message is handled once it is admitted — queue, steer, interrupt or inject. That
+- How a message is handled once it is admitted — queue, steer or interrupt. That
   is [Input modes](input-modes.md), and it is the writer's own choice within its turn,
   which is why it is a different question.
 - How the host learns that a connection ended; that is the transport's business.
