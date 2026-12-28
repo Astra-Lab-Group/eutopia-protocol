@@ -1,6 +1,7 @@
-site_name: eutopia-delegation
-site_description: Handing work to another agent, and knowing which instances exist.
-repo_url: https://github.com/Astra-Lab-Group/eutopia-delegation
+site_name: eutopia-protocol
+site_description: How another party reaches an instance, and what it may ask of it.
+site_url: https://astra-lab-group.github.io/eutopia-protocol/
+repo_url: https://github.com/Astra-Lab-Group/eutopia-protocol
 
 theme:
   name: material
