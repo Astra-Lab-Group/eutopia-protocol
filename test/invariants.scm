@@ -909,6 +909,39 @@
                          (lambda (k . a) #t))
                   #t)))))
 
+;; protocol.md §Models: "A session-level choice overrides it for that session." The choice
+;; is the session's own, so it is recorded on the session's mapping row — where its identity
+;; lives — and the session's summary reports it. Both halves are asserted: the summary
+;; carries the choice after select-model, and a session that made no choice carries none.
+(check-that "select-model records the choice on the session, and its summary reports it"
+  (let* ((h (make-protocol-host
+             #:backend (list (cons 'open (lambda (s) 'sess-1))
+                             (cons 'live? (lambda (id) #t))
+                             (cons 'prompt (lambda (a b c) 'done))
+                             (cons 'cancel (lambda (a) 'cancelled))
+                             (cons 'close (lambda (a) 'closed))
+                             (cons 'delete (lambda (a) #t))
+                             (cons 'select-model (lambda (id p m r) #t)))))
+         (sid (ensure-session h 'acp "k"))
+         (before (list-sessions h 'acp #t))
+         (selection-of (lambda (rows)
+                         (let ((row (find (lambda (r)
+                                            (let ((i (assq 'internal r)))
+                                              (and i (eq? (session-id-value (cdr i))
+                                                          (session-id-value sid)))))
+                                          rows)))
+                           (and row (cdr (assq 'selection row)))))))
+    (select-model h sid 'prov 'chosen 'high)
+    (let* ((after (list-sessions h 'acp #t))
+           (sel (selection-of after)))
+      (and ;; a session that made no choice carries no selection
+           (not (selection-of before))
+           ;; the chosen model, provider and effort are reported
+           (pair? sel)
+           (equal? (cdr (assq 'model sel)) 'chosen)
+           (equal? (cdr (assq 'provider sel)) 'prov)
+           (equal? (cdr (assq 'reasoning sel)) 'high)))))
+
 (check-that "fork and rewind give a new session and keep the previous one"
   (let* ((made '())
          (h (make-protocol-host

@@ -694,6 +694,19 @@ answered: a control operation returns a value, never a stream.
    holder — and defaults to `direct`, the in-process caller. The same holder re-entering
    is not a second writer."
   (let* ((options (if (null? options) '() (car options)))
+         ;; protocol.md §Models: the session's own model choice travels with the turn, so
+         ;; the backend calls the model the session selected. A session that has made no
+         ;; choice carries none, and the deployment's configured model stays in force.
+         (selection (session-model-selection session-id))
+         (options (append
+                   (if (model-selection-model selection)
+                       (append
+                        (list (cons 'model (model-selection-model selection)))
+                        (if (model-selection-reasoning selection)
+                            (list (cons 'reasoning (model-selection-reasoning selection)))
+                            '()))
+                       '())
+                   options))
          (holder (or (let ((p (and (list? options) (assq 'holder options))))
                        (and p (cdr p)))
                      'direct))
@@ -767,7 +780,17 @@ answered: a control operation returns a value, never a stream.
                                  ;; the session belongs to none
                                  (if (mapping-affiliation row)
                                      (cons 'project (mapping-affiliation row))
-                                     (cons 'project #f)))))
+                                     (cons 'project #f))
+                                 ;; protocol.md §Session list: the model in force for the
+                                 ;; session, or #f when the session has made no choice and
+                                 ;; the deployment's default is in force.
+                                 (let ((sel (session-model-selection (mapping-internal row))))
+                                   (cons 'selection
+                                         (if (model-selection-model sel)
+                                             (list (cons 'provider (model-selection-provider sel))
+                                                   (cons 'model (model-selection-model sel))
+                                                   (cons 'reasoning (model-selection-reasoning sel)))
+                                             #f))))))
                (loop (cdr keys) (cons entry out))))))))
 
 (define (delete-session h protocol external)
@@ -1059,11 +1082,35 @@ is capped at 500; ORDER is `latest` (the default) or `oldest`. A stale cursor an
 
 (define (select-model h session-id provider model . reasoning)
   "\"All three values are required\" — reasoning is optional: omitted, the deployment
-default is used."
+default is used.
+
+   The choice is the session's own (protocol.md §Models): it is recorded on the session's
+   mapping row — where the session's identity lives — so it survives a restart and the
+   session's summary can report it, and the backend is told so the session's later turns use
+   it. A session that has made no choice carries no selection, and the deployment's default
+   is in force."
   (let ((effort (if (null? reasoning) #f (car reasoning))))
     (unless (and provider model)
       (error "protocol-host: select-model needs a provider and a model"))
-    ((backend-op h 'select-model) (session-id-value session-id) provider model effort)
+    ;; The mapping row is keyed by the protocol's own identifier here (the caller addressed
+    ;; the session by its own id), so the selection is found by walking the rows for the
+    ;; internal id the session-id names.
+    (store-load-once! (host-store h))
+    (let ((value (session-id-value session-id)))
+      (when (assq 'select-model (host-backend h))
+        ((backend-op h 'select-model) value provider model effort))
+      (for-each
+       (lambda (key)
+         (let* ((row (hash-ref (store-hash (host-store h)) key)))
+           (when (and row (equal? (session-id-value (mapping-internal row)) value))
+             (let ((sid (mapping-internal row)))
+               (mapping-set! (host-store h) (car key) (cdr key)
+                             (make-mapping (make-session-id value
+                                                            (make-model-selection provider model effort))
+                                           (mapping-created row)
+                                           (mapping-activity row)
+                                           (mapping-affiliation row)))))))
+       (hash-map->list (lambda (k v) k) (store-hash (host-store h)))))
     'selected))
 
 ;;; ---------------------------------------------------------------------------
@@ -1168,12 +1215,25 @@ default is used."
                             ;; options alist as the input mode.
                             (attachments (let ((p (and (list? options) (assq 'attachments options))))
                                            (and p (cdr p))))
+                            ;; protocol.md §Models: the session's model choice travels with
+                            ;; the prompt so the source's turn calls the model the session
+                            ;; selected.
+                            (model-choice (let ((p (and (list? options) (assq 'model options))))
+                                            (and p (cdr p))))
+                            (reasoning-choice (let ((p (and (list? options) (assq 'reasoning options))))
+                                                (and p (cdr p))))
                             (prompt-options
                              (append (if (and mode (memq 'mode (map car (source))))
                                          (list (cons 'mode mode))
                                          '())
                                      (if (pair? attachments)
                                          (list (cons 'attachments attachments))
+                                         '())
+                                     (if model-choice
+                                         (list (cons 'model model-choice))
+                                         '())
+                                     (if reasoning-choice
+                                         (list (cons 'reasoning reasoning-choice))
                                          '())))
                             (rest (if (pair? prompt-options)
                                       (list prompt-options)
@@ -1198,7 +1258,17 @@ default is used."
                       (when entry ((op 'close) (cdr entry)) (forget id)))
                     'closed))
      (cons 'delete (lambda (id) (forget id) #t))
-     (cons 'select-model (lambda (id provider model reasoning) #f))
+     (cons 'select-model (lambda (id provider model reasoning)
+                           ;; protocol.md §Models: the choice is the session's own and the
+                           ;; source that runs the session is told, so its later turns use
+                           ;; it. A source that carries no select-model answers `unchanged`:
+                           ;; the mapping still records the choice, which is all a
+                           ;; deployment without per-session selection can honour.
+                           (let ((s (session-of id)))
+                             (if (and s (memq 'select-model (map car (source))))
+                                 (catch #t (lambda () ((op 'select-model) s provider model reasoning))
+                                          (lambda (k . a) 'unchanged))
+                                 'unchanged))))
      ;; The 0.6.0 operations: the source the program provides carries them (eutopia's
      ;; program.md); a source that does not is a deployment without them, not an error.
      (cons 'history (lambda (id cursor limit order)

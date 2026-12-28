@@ -357,7 +357,11 @@
                              ;; protocol.md §Session list: the project the session belongs to,
                              ;; or absent when it belongs to none. `project` is a field the row
                              ;; carries; a row that carries none says so by leaving it out.
-                             (project (cdr (assq 'project row))))
+                             (project (cdr (assq 'project row)))
+                             ;; protocol.md §Session list: the model in force for the
+                             ;; session, or absent when the session has made no choice and
+                             ;; the deployment's default is in force.
+                             (selection (cdr (assq 'selection row))))
                         (append
                          (list (cons 'id sid)
                                (cons 'state (session-state-of host sid))
@@ -365,6 +369,9 @@
                                (cons 'title ""))
                          (if project
                              (list (cons 'project (project-row-of host project)))
+                             '())
+                         (if selection
+                             (list (cons 'model selection))
                              '()))))
                     rows)))
     ;; guile-json writes a list as an object and a vector as an array (an array is a
