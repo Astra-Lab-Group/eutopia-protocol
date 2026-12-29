@@ -19,7 +19,6 @@ COMPONENTS = {
     "eutopia-protocol-host": "protocol-host",
     "eutopia-protocol-acp": "acp",
     "eutopia-protocol-a2a": "a2a",
-    "eutopia-acp-app": "acp-app",
 }
 
 PROVIDERS = ("spawn", "fork", "acp")
@@ -113,12 +112,6 @@ def test_a_task_is_a_session() -> None:
     check("a task is stated to be a session",
           "a task is a session" in text or "一个任务就是一个会话" in text)
 
-
-def test_bundle_is_not_a_role() -> None:
-    """Which role a deployment holds is not a property of the bundle it ships."""
-    text = read(DOCS / "acp-app.md").lower()
-    check("a bundle is stated not to be a role",
-          "not a role" in text or "不是一个角色" in text)
 
 def main() -> int:
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]

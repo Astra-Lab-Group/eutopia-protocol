@@ -34,7 +34,7 @@ for the same code path.
 | `cancel` | Session id | Terminal state | A separate path from `prompt` |
 | `delete-session` | Key | Mapping dropped, artefacts removed | Idempotent on an unknown key |
 | `rewind` | Key, the entry id of the user input being acted on, and the new text | The new and the previous session ids | The caller's key now maps to the branch; the old session is kept as archived |
-| `select-model` | Session id, provider, model, optional reasoning effort | Confirmation | Reasoning is optional; the deployment default is used when it is omitted |
+| `select-model` | Session id, provider, model, optional reasoning effort | Confirmation | Reasoning is optional; the deployment default is used when it is omitted. The choice is recorded on the session's mapping row and the session's later turns use it |
 
 **The host owns one durable mapping.**
 
@@ -87,7 +87,9 @@ produces one. That distinction is what makes `prompt` a control operation.
 
 **A session summary is a mapping row.** `list-sessions` reports the external key, the internal
 session id, the creation time and the last activity — the fields the mapping holds, because it
-is the mapping being listed, not the session.
+is the mapping being listed, not the session. A session that has selected a model carries that
+selection in its summary; one that has made no choice carries none, and the deployment's
+default is in force.
 
 **The mapping is the host's; the session is the backend's.** The host stores which external
 key names which session id, asks the backend whether that id is still live, and creates a new

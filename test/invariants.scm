@@ -16,10 +16,10 @@
 
 ;;; The modules under test. An implementation provides them.
 (use-modules (eutopia protocol-host)
+             (eutopia protocol-direct)
              (eutopia protocol-acp)
              (eutopia protocol-a2a)
-             (eutopia protocol-direct)
-             (eutopia acp-app))
+             (eutopia protocol-direct))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Harness
@@ -67,6 +67,60 @@
 
 (define (fresh-host)
   (make-protocol-host #:backend (make-test-session-backend)))
+
+;;; A session source (the shape boot-sessions answers: open/prompt/live?/close) as a host
+;;; backend, and ACP served over it. This is what the deployment does when it reaches a
+;;; sessions source over ACP; it lives here so a test can drive a fake source without a
+;;; module for it. (The former `eutopia-acp-app` bundle carried this; the bundle was not a
+;;; component and nothing named it, so it is gone — the pieces are the host and the
+;;; adapter, which both remain.)
+(define (make-source-backend sessions)
+  (let ((open (cdr (assq 'open sessions)))
+        (prompt (cdr (assq 'prompt sessions)))
+        (live (cdr (assq 'live? sessions)))
+        (close (cdr (assq 'close sessions)))
+        (cells '()))
+    (define (fresh-id)
+      (let* ((day (strftime "%Y%m%d" (gmtime (current-time))))
+             (hex "0123456789abcdef"))
+        (string->symbol
+         (let loop ((n 16) (acc '()))
+           (if (zero? n)
+               (string-append day "_" (list->string acc))
+               (loop (- n 1) (cons (string-ref hex (random 16)) acc)))))))
+    (define (forget id)
+      (set! cells (filter (lambda (e) (not (eq? (car e) id))) cells)))
+    (list
+     (cons 'open (lambda (selection)
+                   (let ((id (fresh-id)))
+                     (set! cells (cons (cons id (open)) cells))
+                     id)))
+     (cons 'live? (lambda (id)
+                    (let ((entry (assq id cells)))
+                      (and entry (live (cdr entry)) #t))))
+     (cons 'prompt
+           (lambda (id text options)
+             (let ((entry (assq id cells)))
+               (cond ((not entry) 'closed)
+                     ((not (live (cdr entry))) 'closed)
+                     (else
+                      (let ((answer (prompt (cdr entry) text)))
+                        (if (and (pair? answer) (eq? (car answer) 'failed)) 'failed 'done)))))))
+     (cons 'cancel (lambda (id) 'unchanged))
+     (cons 'close (lambda (id)
+                    (let ((entry (assq id cells)))
+                      (when entry (close (cdr entry)) (forget id)))
+                    'closed))
+     (cons 'delete (lambda (id) (forget id) #t))
+     (cons 'select-model (lambda (id provider model reasoning) #f)))))
+
+(define* (acp-serve-sessions sessions #:key (in (current-input-port)) (out (current-output-port))
+                             (bind-events #f))
+  "Serve one ACP connection over the session source SESSIONS: a host over a backend built
+   from it, and the ACP adapter over that host."
+  (let* ((host (make-protocol-host #:backend (make-source-backend sessions)))
+         (serve (lambda () (acp-serve (make-acp-adapter host) in out))))
+    (if bind-events (bind-events serve) (serve))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Invariant 1 — The host owns one durable mapping.
@@ -317,48 +371,6 @@
            #t))))
 
 ;;; ---------------------------------------------------------------------------
-;;; Invariant 18 — The bundle contains what it says.
-;;;
-;;; acp-app.md §What the bundle is: "The protocol host, the ACP adapter, the access
-;;; row, the surface rows an ACP client needs."
-;;; ---------------------------------------------------------------------------
-
-(check-that "the bundle declares the host, the adapter, the access row and the surface"
-  (let ((rows (bundle-rows (acp-app-bundle))))
-    (and (memq 'protocol-host rows)
-         (memq 'protocol-acp rows)
-         (memq 'access rows)
-         (memq 'surface rows)
-         #t)))
-
-;;; ---------------------------------------------------------------------------
-;;; Invariant 19 — A bundle is not a role.
-;;;
-;;; acp-app.md §What the bundle is: "Which role the deployment holds… is a property of
-;;; its own identity, not of the bundle it was assembled from."
-;;; ---------------------------------------------------------------------------
-
-(check-that "the same bundle serves deployments with different roles"
-  (let* ((bundle (acp-app-bundle))
-         (one (make-instance #:bundle bundle #:role 'orchestrator))
-         (two (make-instance #:bundle bundle #:role 'executor)))
-    (and (eq? (instance-role one) 'orchestrator)
-         (eq? (instance-role two) 'executor)
-         (eq? (instance-bundle one) (instance-bundle two)))))
-
-;;; ---------------------------------------------------------------------------
-;;; Invariant 20 — The access row ships with the bundle.
-;;;
-;;; acp-app.md §What this bundle guarantees: "A reachable deployment answers the
-;;; question of who may reach it."
-;;; ---------------------------------------------------------------------------
-
-(check-that "the bundle cannot be assembled without an access row"
-  (catch #t
-    (lambda () (assemble-bundle! (bundle-without (acp-app-bundle) 'access)) #f)
-    (lambda _ #t)))
-
-;;; ---------------------------------------------------------------------------
 
 ;;; ---------------------------------------------------------------------------
 ;;; The first acceptance, at the protocol level: an ACP client opens a session, sends a prompt,
@@ -378,7 +390,7 @@
                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/start\",\"params\":[\"client-key\"]}\n"
                "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/prompt\",\"params\":[\"client-key\",\"probe-task\"]}\n"
                "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/close\",\"params\":[\"client-key\"]}\n"))))
-    (acp-app-serve sessions #:in in #:out out)
+    (acp-serve-sessions sessions #:in in #:out out)
     (let ((text (get-output-string out)))
       (and (string-contains text "\"id\":1")
            (string-contains text "\"id\":2")
@@ -402,7 +414,7 @@
                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/start\",\"params\":[\"k\"]}\n"
                "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/prompt\",\"params\":[\"k\",\"first\"]}\n"
                "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/prompt\",\"params\":[\"k\",\"second\"]}\n"))))
-    (acp-app-serve sessions #:in in #:out out)
+    (acp-serve-sessions sessions #:in in #:out out)
     (let ((text (get-output-string out)))
       (and (equal? (reverse tasks) '("first" "second"))
            (not (string-contains text "\"error\""))
@@ -429,7 +441,7 @@
               (string-append
                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/start\",\"params\":[\"k\"]}\n"
                "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/prompt\",\"params\":[\"k\",\"task\"]}\n"))))
-    (acp-app-serve sessions #:in in #:out out
+    (acp-serve-sessions sessions #:in in #:out out
                    #:bind-events (lambda (thunk)
                                    (set! notify (acp-notifier out))
                                    (thunk)))
@@ -658,6 +670,21 @@
                   (eq? (await-result rq 200) #f))))))
 
 ;;; A connection that declines does not win; the next attached connection that answers does.
+(check-that "a disconnected recipient settles a pending request"
+  (let* ((hub (fresh-host))
+         (a (open-output-string))
+         (b (open-output-string)))
+    (host-attach! hub 'session-disconnect (list 'a a))
+    (host-attach! hub 'session-disconnect (list 'b b))
+    (let* ((rq (request-in-thread hub 'session-disconnect 'approval '((kind . approval))))
+           (id-a (wait-for-id a 200))
+           (id-b (wait-for-id b 200)))
+      (and id-a id-b
+           (begin
+             (host-detach! hub 'session-disconnect 'a)
+             (settle-later hub b #f)
+             (eq? (await-result rq 200) #f))))))
+
 (check-that "a declining connection does not settle the request"
   (let* ((hub (fresh-host))
          (a (open-output-string))
@@ -800,6 +827,70 @@
     (catch #t (lambda () (history h (ensure-session h 'acp "k") #f 10 'random) #f)
            (lambda (k . a) #t))))
 
+;;; ---------------------------------------------------------------------------
+;;; session-trajectory (protocol.md §Trajectory)
+;;; ---------------------------------------------------------------------------
+
+(check-that "trajectory takes a cursor, a limit capped at 500, and an order"
+  ;; protocol.md §Trajectory: same paging rules as history — cursor opaque, limit capped at
+  ;; 500, order latest or oldest.
+  (let* ((seen '())
+         (h (make-protocol-host
+             #:backend (list (cons 'open (lambda (s) 'sess-1))
+                             (cons 'live? (lambda (id) #t))
+                             (cons 'trajectory (lambda (id cursor limit order)
+                                                 (set! seen (list id cursor limit order))
+                                                 (list (cons 'items (vector))
+                                                       (cons 'cursor #f)
+                                                       (cons 'has_more #f)
+                                                       (cons 'reset #f))))
+                             (cons 'prompt (lambda (a b c) 'done))
+                             (cons 'cancel (lambda (a) 'cancelled))
+                             (cons 'close (lambda (a) 'closed))
+                             (cons 'delete (lambda (a) #t))
+                             (cons 'select-model (lambda (a b c d) #t))))))
+    (trajectory h (ensure-session h 'acp "k") #f 999 'latest)
+    (and (equal? (caddr seen) 500)
+         (eq? (cadddr seen) 'latest)
+         (eq? (cadr seen) #f))))
+
+(check-that "trajectory answers every entry the record holds, including the kinds the projection passes over"
+  ;; protocol.md §Trajectory: a `usage` entry, a `todo` snapshot and a `plugin:` entry are the
+  ;; record's own facts; the trajectory is where they are read back.
+  (let* ((rows (vector '((id . "e1") (time . 1700000000) (kind . "task")
+                         (producer . "user") (content . "index the repo"))
+                       '((id . "e2") (time . 1700000001) (kind . "usage")
+                         (producer . "provider") (content . ((prompt . 100))))
+                       '((id . "e3") (time . 1700000002) (kind . "plugin:jobs/running")
+                         (producer . "system") (content . "one"))))
+         (h (make-protocol-host
+             #:backend (list (cons 'open (lambda (s) 'sess-1))
+                             (cons 'live? (lambda (id) #t))
+                             (cons 'trajectory (lambda (id cursor limit order)
+                                                 (list (cons 'items rows)
+                                                       (cons 'cursor #f)
+                                                       (cons 'has_more #f)
+                                                       (cons 'reset #f))))
+                             (cons 'prompt (lambda (a b c) 'done))
+                             (cons 'cancel (lambda (a) 'cancelled))
+                             (cons 'close (lambda (a) 'closed))
+                             (cons 'delete (lambda (a) #t))
+                             (cons 'select-model (lambda (a b c d) #t))))))
+    (equal? (cdr (assq 'items (trajectory h (ensure-session h 'acp "k") #f 100 'oldest)))
+            rows)))
+
+(check-that "a backend with no record answers an empty trajectory page, not an error"
+  (let ((h (make-protocol-host
+            #:backend (list (cons 'open (lambda (s) 'sess-1))
+                            (cons 'live? (lambda (id) #t))
+                            (cons 'prompt (lambda (a b c) 'done))
+                            (cons 'cancel (lambda (a) 'cancelled))
+                            (cons 'close (lambda (a) 'closed))
+                            (cons 'delete (lambda (a) #t))
+                            (cons 'select-model (lambda (a b c d) #t))))))
+    (equal? (trajectory h (ensure-session h 'acp "k") #f 100 'oldest)
+            (list (cons 'items (vector)) (cons 'cursor #f) (cons 'has_more #f) (cons 'reset #f)))))
+
 (check-that "select-model needs a provider and a model; reasoning is optional"
   (let* ((asked '())
          (h (make-protocol-host
@@ -817,6 +908,39 @@
            (begin (catch #t (lambda () (select-model h sid #f 'model) #f)
                          (lambda (k . a) #t))
                   #t)))))
+
+;; protocol.md §Models: "A session-level choice overrides it for that session." The choice
+;; is the session's own, so it is recorded on the session's mapping row — where its identity
+;; lives — and the session's summary reports it. Both halves are asserted: the summary
+;; carries the choice after select-model, and a session that made no choice carries none.
+(check-that "select-model records the choice on the session, and its summary reports it"
+  (let* ((h (make-protocol-host
+             #:backend (list (cons 'open (lambda (s) 'sess-1))
+                             (cons 'live? (lambda (id) #t))
+                             (cons 'prompt (lambda (a b c) 'done))
+                             (cons 'cancel (lambda (a) 'cancelled))
+                             (cons 'close (lambda (a) 'closed))
+                             (cons 'delete (lambda (a) #t))
+                             (cons 'select-model (lambda (id p m r) #t)))))
+         (sid (ensure-session h 'acp "k"))
+         (before (list-sessions h 'acp #t))
+         (selection-of (lambda (rows)
+                         (let ((row (find (lambda (r)
+                                            (let ((i (assq 'internal r)))
+                                              (and i (eq? (session-id-value (cdr i))
+                                                          (session-id-value sid)))))
+                                          rows)))
+                           (and row (cdr (assq 'selection row)))))))
+    (select-model h sid 'prov 'chosen 'high)
+    (let* ((after (list-sessions h 'acp #t))
+           (sel (selection-of after)))
+      (and ;; a session that made no choice carries no selection
+           (not (selection-of before))
+           ;; the chosen model, provider and effort are reported
+           (pair? sel)
+           (equal? (cdr (assq 'model sel)) 'chosen)
+           (equal? (cdr (assq 'provider sel)) 'prov)
+           (equal? (cdr (assq 'reasoning sel)) 'high)))))
 
 (check-that "fork and rewind give a new session and keep the previous one"
   (let* ((made '())
@@ -859,6 +983,512 @@
                                 (cons 'select-model (lambda (a b c d) #t))))))
     (and (equal? (models h) '(((id . "m1"))))
          (equal? (models bare) '()))))
+
+;;; ---------------------------------------------------------------------------
+;;; skills-catalogue (protocol.md §Skills)
+;;; ---------------------------------------------------------------------------
+
+(check-that "skills-catalogue answers the deployment's skills, and an empty list when it offers none"
+  ;; protocol.md §Skills: the catalogue is the deployment's, not a session's — it takes no
+  ;; session — and a deployment that registers no provider answers an empty list.
+  (let* ((entries '(((name . "deploy") (summary . "how a release is cut"))
+                    ((name . "review") (summary . "how a diff is read"))))
+         (h (make-protocol-host
+             #:backend (list (cons 'open (lambda (s) 'sess-1))
+                             (cons 'live? (lambda (id) #t))
+                             (cons 'skills (lambda () entries))
+                             (cons 'prompt (lambda (a b c) 'done))
+                             (cons 'cancel (lambda (a) 'cancelled))
+                             (cons 'close (lambda (a) 'closed))
+                             (cons 'delete (lambda (a) #t)))))
+         (bare (make-protocol-host
+                #:backend (list (cons 'open (lambda (s) 'sess-1))
+                                (cons 'live? (lambda (id) #t))
+                                (cons 'prompt (lambda (a b c) 'done))
+                                (cons 'cancel (lambda (a) 'cancelled))
+                                (cons 'close (lambda (a) 'closed))
+                                (cons 'delete (lambda (a) #t))))))
+    (and (equal? (vector->list (cdr (assq 'items (skills-catalogue h)))) entries)
+         (equal? (vector->list (cdr (assq 'items (skills-catalogue bare)))) '()))))
+
+(check-that "a skill entry with no summary is not carried on the wire"
+  ;; protocol.md §Skills: an entry is a name and a summary. A backend that answers something
+  ;; else has not answered a skill, and the reading does not pass it on.
+  (let* ((entries '(((name . "deploy") (summary . "how a release is cut"))
+                    ((name . "nameless"))))
+         (h (make-protocol-host
+             #:backend (list (cons 'open (lambda (s) 'sess-1))
+                             (cons 'live? (lambda (id) #t))
+                             (cons 'skills (lambda () entries))
+                             (cons 'prompt (lambda (a b c) 'done))
+                             (cons 'cancel (lambda (a) 'cancelled))
+                             (cons 'close (lambda (a) 'closed))
+                             (cons 'delete (lambda (a) #t))))))
+    (equal? (vector->list (cdr (assq 'items (skills-catalogue h))))
+            '(((name . "deploy") (summary . "how a release is cut"))))))
+
+;;; ---------------------------------------------------------------------------
+;;; mcp-servers (protocol.md §MCP servers)
+;;; ---------------------------------------------------------------------------
+
+(check-that "mcp-servers answers the servers the deployment declares, and an empty list when it names none"
+  ;; protocol.md §MCP servers: the roster is the deployment's, not a session's — it takes no
+  ;; session — and a deployment that names no server answers an empty list.
+  (let* ((conns (list (list 'mcp-connection (list 'name 'docs) (list 'transport 'stdio)
+                            (list 'url #f) (list 'tools '((search . d) (read . d)))
+                            (list 'resources '("file:///a.md")))
+                      (list 'mcp-connection (list 'name 'search) (list 'transport 'http)
+                            (list 'url "http://x") (list 'tools '()) (list 'resources '()))))
+         (h (make-protocol-host
+             #:backend (list (cons 'open (lambda (s) 'sess-1))
+                             (cons 'live? (lambda (id) #t))
+                             (cons 'mcp (lambda () conns))
+                             (cons 'mcp-connected (lambda () '(docs)))
+                             (cons 'prompt (lambda (a b c) 'done))
+                             (cons 'cancel (lambda (a) 'cancelled))
+                             (cons 'close (lambda (a) 'closed))
+                             (cons 'delete (lambda (a) #t)))))
+         (bare (make-protocol-host
+                #:backend (list (cons 'open (lambda (s) 'sess-1))
+                                (cons 'live? (lambda (id) #t))
+                                (cons 'prompt (lambda (a b c) 'done))
+                                (cons 'cancel (lambda (a) 'cancelled))
+                                (cons 'close (lambda (a) 'closed))
+                                (cons 'delete (lambda (a) #t))))))
+    (let ((items (vector->list (cdr (assq 'items (mcp-servers h))))))
+      (and (= (length items) 2)
+           (equal? (cdr (assq 'name (car items))) "docs")
+           (equal? (cdr (assq 'transport (car items))) "stdio")
+           (equal? (cdr (assq 'tools (car items))) '("search" "read"))
+           (equal? (cdr (assq 'resources (car items))) '("file:///a.md"))
+           ;; docs is registered; search is declared and not connected — two different facts
+           (eq? (cdr (assq 'connected (car items))) #t)
+           (not (cdr (assq 'connected (cadr items))))
+           (equal? (cdr (assq 'url (cadr items))) "http://x")
+           (equal? (mcp-servers bare) (list (cons 'items (vector))))))))
+
+(check-that "a server with no declared tools or resources answers empty lists, not missing fields"
+  ;; protocol.md §MCP servers: a server that offers nothing is a server that offers nothing —
+  ;; the roster names the fields rather than leaving them out, so a surface reads one shape.
+  (let* ((conn (list 'mcp-connection (list 'name 'bare) (list 'transport 'stdio)))
+         (h (make-protocol-host
+             #:backend (list (cons 'open (lambda (s) 'sess-1))
+                             (cons 'live? (lambda (id) #t))
+                             (cons 'mcp (lambda () (list conn)))
+                             (cons 'prompt (lambda (a b c) 'done))
+                             (cons 'cancel (lambda (a) 'cancelled))
+                             (cons 'close (lambda (a) 'closed))
+                             (cons 'delete (lambda (a) #t))))))
+    (let ((row (vector-ref (cdr (assq 'items (mcp-servers h))) 0)))
+      (and (equal? (cdr (assq 'tools row)) '())
+           (equal? (cdr (assq 'resources row)) '())
+           (not (cdr (assq 'connected row)))
+           (not (assq 'url row))))))
+
+;;; ---------------------------------------------------------------------------
+;;; schedule-list (protocol.md §Schedules)
+;;; ---------------------------------------------------------------------------
+
+(check-that "schedule-list answers the schedules the deployment declares, and an empty list when it names none"
+  ;; protocol.md §Schedules: the roster is the deployment's, not a session's, and a deployment
+  ;; that declares no schedule answers an empty list.
+  (let* ((rows '(((kind . at) (when . 1700000000) (work "nightly"))
+                 ((kind . after) (when . 3600) (work "sweep" "prune"))))
+         (h (make-protocol-host
+             #:backend (list (cons 'open (lambda (s) 'sess-1))
+                             (cons 'live? (lambda (id) #t))
+                             (cons 'schedules (lambda () rows))
+                             (cons 'prompt (lambda (a b c) 'done))
+                             (cons 'cancel (lambda (a) 'cancelled))
+                             (cons 'close (lambda (a) 'closed))
+                             (cons 'delete (lambda (a) #t)))))
+         (bare (make-protocol-host
+                #:backend (list (cons 'open (lambda (s) 'sess-1))
+                                (cons 'live? (lambda (id) #t))
+                                (cons 'prompt (lambda (a b c) 'done))
+                                (cons 'cancel (lambda (a) 'cancelled))
+                                (cons 'close (lambda (a) 'closed))
+                                (cons 'delete (lambda (a) #t))))))
+    (let ((items (vector->list (cdr (assq 'items (schedule-list h))))))
+      (and (= (length items) 2)
+           (equal? (cdr (assq 'kind (car items))) 'at)
+           (equal? (cdr (assq 'when (car items))) 1700000000)
+           (equal? (cdr (assq 'work (car items))) '("nightly"))
+           (equal? (cdr (assq 'work (cadr items))) '("sweep" "prune"))
+           (equal? (schedule-list bare) (list (cons 'items (vector))))))))
+
+(check-that "an entry that is not a schedule is not carried on the wire"
+  ;; protocol.md §Schedules: an entry the config holds that is not a schedule value is left
+  ;; out rather than shown as a row with holes.
+  (let* ((rows '(((kind . at) (when . 1) (work "good"))
+                 ((kind . at) (when . 2))
+                 ((when . 3) (work "no kind"))))
+         (h (make-protocol-host
+             #:backend (list (cons 'open (lambda (s) 'sess-1))
+                             (cons 'live? (lambda (id) #t))
+                             (cons 'schedules (lambda () rows))
+                             (cons 'prompt (lambda (a b c) 'done))
+                             (cons 'cancel (lambda (a) 'cancelled))
+                             (cons 'close (lambda (a) 'closed))
+                             (cons 'delete (lambda (a) #t))))))
+    (equal? (vector->list (cdr (assq 'items (schedule-list h))))
+            '(((kind . at) (when . 1) (work "good"))))))
+
+;;; ---------------------------------------------------------------------------
+;;; approval-preset (protocol.md §Approval)
+;;; ---------------------------------------------------------------------------
+
+(check-that "approval-preset answers the preset the deployment runs, and nothing when it named none"
+  ;; protocol.md §Approval: the preset is the deployment's property, not a session's, so it
+  ;; takes no session. Three answers are the contract — the preset in force, a backend that
+  ;; runs none, and a backend that answers no preset at all — because a surface must be able
+  ;; to tell "none in force" from a name nobody chose, and must never be handed a name it
+  ;; invented. Reading the backend rather than a constant is what the last two prove.
+  (let* ((base (list (cons 'open (lambda (s) 'sess-1))
+                     (cons 'live? (lambda (id) #t))
+                     (cons 'prompt (lambda (a b c) 'done))
+                     (cons 'cancel (lambda (a) 'cancelled))
+                     (cons 'close (lambda (a) 'closed))
+                     (cons 'delete (lambda (a) #t))))
+         (named (make-protocol-host
+                 #:backend (cons (cons 'approval-preset (lambda () 'smart-llm)) base)))
+         (unnamed (make-protocol-host
+                   #:backend (cons (cons 'approval-preset (lambda () #f)) base)))
+         (absent (make-protocol-host #:backend base)))
+    (and (equal? (approval-preset named) (list (cons 'preset "smart-llm")))
+         (equal? (approval-preset unnamed) '())
+         (equal? (approval-preset absent) '()))))
+
+(check-that "the session backend carries the source's approval preset through to the host"
+  ;; protocol.md §Approval: the preset travels from the program's source, through the backend
+  ;; the host is built on, to the wire. A backend built by hand does not exercise that path —
+  ;; which is how a preset the deployment named went unanswered while every other assertion
+  ;; about the answer passed: the answer layer was right and nothing fed it.
+  (let* ((make (lambda (source)
+                 (let ((ctx ((@ (eutopia cordis) root-context))))
+                   ((@ (eutopia cordis) ctx-provide) ctx 'sessions source)
+                   (make-protocol-host #:backend (make-session-backend-from-source ctx)))))
+         (named (make (list (cons 'open (lambda (id) 'sess))
+                            (cons 'live? (lambda (s) #t))
+                            (cons 'approval-preset (lambda () 'smart-jev)))))
+         (unnamed (make (list (cons 'open (lambda (id) 'sess))
+                              (cons 'live? (lambda (s) #t))))))
+    (and (equal? (approval-preset named) (list (cons 'preset "smart-jev")))
+         (equal? (approval-preset unnamed) '()))))
+
+;;; ---------------------------------------------------------------------------
+;;; Projects (protocol.md §Projects)
+;;; ---------------------------------------------------------------------------
+
+(check-that "a project is created, listed in creation order, and its name cannot be taken twice"
+  ;; protocol.md §Projects: "Makes a project and answers it. A name already taken is refused,
+  ;; not overwritten."
+  (let* ((h (make-protocol-host
+             #:backend (list (cons 'open (lambda (s) 'sess-1))
+                             (cons 'live? (lambda (id) #t))
+                             (cons 'prompt (lambda (a b c) 'done))
+                             (cons 'cancel (lambda (a) 'cancelled))
+                             (cons 'close (lambda (a) 'closed))
+                             (cons 'delete (lambda (a) #t))
+                             (cons 'select-model (lambda (a b c d) #t)))))
+         (a (project-create h "Alpha" "the first one"))
+         (b (project-create h "Beta" #f)))
+    (and (equal? (cdr (assq 'name a)) "Alpha")
+         (equal? (cdr (assq 'description a)) "the first one")
+         ;; an absent description stays absent
+         (not (assq 'description b))
+         (equal? (map (lambda (r) (cdr (assq 'name r)))
+                     (vector->list (cdr (assq 'items (project-list h)))))
+                 '("Alpha" "Beta"))
+         ;; a second "Alpha" is refused, not overwritten
+         (catch #t (lambda () (project-create h "Alpha" #f) #f) (lambda (k . a) #t)))))
+
+(check-that "a session belongs to none until it is moved, and the move is the caller's act"
+  ;; protocol.md §Projects: "A session belongs to at most one project, and to none by default.
+  ;; None is a real affiliation — the session is in the list, ungrouped." The move changes no
+  ;; record: the affiliation is not in the record.
+  (let* ((h (make-protocol-host
+             #:backend (list (cons 'open (lambda (s) 'sess-1))
+                             (cons 'live? (lambda (id) #t))
+                             (cons 'prompt (lambda (a b c) 'done))
+                             (cons 'cancel (lambda (a) 'cancelled))
+                             (cons 'close (lambda (a) 'closed))
+                             (cons 'delete (lambda (a) #t))
+                             (cons 'select-model (lambda (a b c d) #t)))))
+         (sid (new-session h 'protocol))
+         (p (project-create h "Alpha" #f))
+         (pid (cdr (assq 'id p))))
+    (project-move h 'protocol (session-id-value sid) pid)
+    (let* ((row (host-mapping h 'protocol 'sess-1))
+           (summaries (session-summaries h (list-sessions h 'protocol #t)))
+           (entry (car (vector->list (cdr (assq 'items summaries))))))
+      (and (equal? (mapping-affiliation row) pid)
+           ;; the session-list row carries the project, by identity and name
+           (equal? (cdr (assq 'id (cdr (assq 'project entry)))) pid)
+           (equal? (cdr (assq 'name (cdr (assq 'project entry)))) "Alpha")))))
+
+(check-that "a session moved to no project is listed ungrouped, and its row says so by leaving the field out"
+  ;; protocol.md §Projects: with no `project` it belongs to none.
+  (let* ((h (make-protocol-host
+             #:backend (list (cons 'open (lambda (s) 'sess-1))
+                             (cons 'live? (lambda (id) #t))
+                             (cons 'prompt (lambda (a b c) 'done))
+                             (cons 'cancel (lambda (a) 'cancelled))
+                             (cons 'close (lambda (a) 'closed))
+                             (cons 'delete (lambda (a) #t))
+                             (cons 'select-model (lambda (a b c d) #t)))))
+         (sid (new-session h 'protocol))
+         (pid (cdr (assq 'id (project-create h "Alpha" #f))))
+         (before (car (vector->list (cdr (assq 'items
+                                                (session-summaries h (list-sessions h 'protocol #t))))))))
+    (project-move h 'protocol 'sess-1 pid)
+    (project-move h 'protocol 'sess-1 "")
+    (let ((after (car (vector->list (cdr (assq 'items
+                                               (session-summaries h (list-sessions h 'protocol #t))))))))
+      ;; a session that belongs to none has no project field at all — not an empty object
+      (and (not (assq 'project before))
+           (not (assq 'project after))
+           (not (mapping-affiliation (host-mapping h 'protocol 'sess-1)))))))
+
+(check-that "naming a project that does not exist is refused"
+  ;; protocol.md §Projects: "A relation to nothing is a mistake a caller made."
+  (let* ((h (make-protocol-host
+             #:backend (list (cons 'open (lambda (s) 'sess-1))
+                             (cons 'live? (lambda (id) #t))
+                             (cons 'prompt (lambda (a b c) 'done))
+                             (cons 'cancel (lambda (a) 'cancelled))
+                             (cons 'close (lambda (a) 'closed))
+                             (cons 'delete (lambda (a) #t))
+                             (cons 'select-model (lambda (a b c d) #t)))))
+         (sid (new-session h 'protocol)))
+    (catch #t (lambda () (project-move h 'protocol 'sess-1 "no-such-project") #f)
+           (lambda (k . a) #t))))
+
+;;; ---------------------------------------------------------------------------
+;;; session/pressure (protocol.md §Context pressure)
+;;; ---------------------------------------------------------------------------
+
+(check-that "pressure answers the backend's reading, or nothing when the backend has none"
+  (let* ((reading '((surface-tokens . 1420) (window . 200000) (fraction . 0.0071)
+                    (next-request-estimate . 1478)))
+         (h (make-protocol-host
+             #:backend (list (cons 'open (lambda (s) 'sess-1))
+                             (cons 'live? (lambda (id) #t))
+                             (cons 'pressure (lambda (id) reading))
+                             (cons 'prompt (lambda (a b c) 'done))
+                             (cons 'cancel (lambda (a) 'cancelled))
+                             (cons 'close (lambda (a) 'closed))
+                             (cons 'delete (lambda (a) #t)))))
+         (bare (make-protocol-host
+                #:backend (list (cons 'open (lambda (s) 'sess-1))
+                                (cons 'live? (lambda (id) #t))
+                                (cons 'prompt (lambda (a b c) 'done))
+                                (cons 'cancel (lambda (a) 'cancelled))
+                                (cons 'close (lambda (a) 'closed))
+                                (cons 'delete (lambda (a) #t))))))
+    ;; The reading is the backend's, field for field.
+    (and (equal? (pressure h (ensure-session h 'acp "k")) reading)
+         ;; protocol.md §Context pressure: "no window means no reading" — a backend with no
+         ;; reading answers nothing at all, never a figure measured against a limit that is
+         ;; not there.
+         (let ((none (pressure bare (ensure-session bare 'acp "k"))))
+           (or (null? none) (not none))))))
+
+(check-that "a reading with a field the contract does not name is projected to those it does"
+  ;; The meter reports `positions` for the compaction policy as well; that is the
+  ;; deployment's own bookkeeping. The wire carries the four fields the contract defines and
+  ;; no other, so a reading that carries more is projected, not passed on whole nor dropped.
+  (let ((h (make-protocol-host
+            #:backend (list (cons 'open (lambda (s) 'sess-1))
+                            (cons 'live? (lambda (id) #t))
+                            (cons 'pressure (lambda (id)
+                                              '((surface-tokens . 1420) (window . 200000)
+                                                (fraction . 0.0071) (positions . (1 2 3))
+                                                (next-request-estimate . 1478))))
+                            (cons 'prompt (lambda (a b c) 'done))
+                            (cons 'cancel (lambda (a) 'cancelled))
+                            (cons 'close (lambda (a) 'closed))
+                            (cons 'delete (lambda (a) #t))))))
+    (equal? (pressure h (ensure-session h 'acp "k"))
+            '((surface-tokens . 1420) (window . 200000) (fraction . 0.0071)
+              (next-request-estimate . 1478)))))
+
+(check-that "a pressure reading that is not the contract's shape is refused, not passed on"
+  (let ((h (make-protocol-host
+            #:backend (list (cons 'open (lambda (s) 'sess-1))
+                            (cons 'live? (lambda (id) #t))
+                            ;; a backend that answers something else: a host must not hand
+                            ;; the surface a number it cannot attribute.
+                            (cons 'pressure (lambda (id) '((nonsense . 1))))
+                            (cons 'prompt (lambda (a b c) 'done))
+                            (cons 'cancel (lambda (a) 'cancelled))
+                            (cons 'close (lambda (a) 'closed))
+                            (cons 'delete (lambda (a) #t))))))
+    (let ((answer (pressure h (ensure-session h 'acp "k"))))
+      (or (null? answer) (not answer)))))
+
+;;; ---------------------------------------------------------------------------
+;;; session/usage (protocol.md §Usage)
+;;; ---------------------------------------------------------------------------
+
+(check-that "usage answers the sums the backend counted, and a cache total only when one was counted"
+  ;; protocol.md §Usage: the totals are sums over the record's `usage` entries. `cache-read`
+  ;; travels only when a provider reported it — a zero would claim the providers counted zero
+  ;; cached tokens, which is a different fact from their not counting them.
+  (let* ((reading '((prompt . 3600) (completion . 1020) (cache-read . 2700)
+                    (compactions . 2) (output-speed . 42)))
+         (silent '((prompt . 800) (completion . 120) (compactions . 0)))
+         (h (make-protocol-host
+             #:backend (list (cons 'open (lambda (s) 'sess-1))
+                             (cons 'live? (lambda (id) #t))
+                             (cons 'usage (lambda (id) reading))
+                             (cons 'prompt (lambda (a b c) 'done))
+                             (cons 'cancel (lambda (a) 'cancelled))
+                             (cons 'close (lambda (a) 'closed))
+                             (cons 'delete (lambda (a) #t)))))
+         (h2 (make-protocol-host
+              #:backend (list (cons 'open (lambda (s) 'sess-1))
+                              (cons 'live? (lambda (id) #t))
+                              (cons 'usage (lambda (id) silent))
+                              (cons 'prompt (lambda (a b c) 'done))
+                              (cons 'cancel (lambda (a) 'cancelled))
+                              (cons 'close (lambda (a) 'closed))
+                              (cons 'delete (lambda (a) #t))))))
+    (and (equal? (usage h (ensure-session h 'acp "k"))
+                 ;; the projection orders the required fields first, then the optional ones,
+                 ;; so the answer is compared field for field rather than by list order
+                 '((prompt . 3600) (completion . 1020) (compactions . 2)
+                   (cache-read . 2700) (output-speed . 42)))
+         ;; A backend that counted no cache answers no `cache-read` field at all.
+         (let ((none (usage h2 (ensure-session h2 'acp "k"))))
+           (and (pair? none)
+                (not (assq 'cache-read none))
+                ;; and no rate: there is nothing to measure, not a measurement of nothing
+                (not (assq 'output-speed none))
+                ;; `compactions` is required and is zero for a record never compacted
+                (equal? (assq-ref none 'compactions) 0))))))
+
+(check-that "usage carries a rate only when the record has a rate to measure"
+  ;; protocol.md §Usage: `output-speed` is measured from the record's own timestamps, and a
+  ;; record with no completed call answers nothing rather than a zero that looks like a
+  ;; measurement — the same rule as `cache-read`.
+  (let* ((measured '((prompt . 3600) (completion . 1020) (compactions . 1)
+                     (output-speed . 42)))
+         (unmeasured '((prompt . 800) (completion . 120) (compactions . 0)))
+         (h (make-protocol-host
+             #:backend (list (cons 'open (lambda (s) 'sess-1))
+                             (cons 'live? (lambda (id) #t))
+                             (cons 'usage (lambda (id) measured))
+                             (cons 'prompt (lambda (a b c) 'done))
+                             (cons 'cancel (lambda (a) 'cancelled))
+                             (cons 'close (lambda (a) 'closed))
+                             (cons 'delete (lambda (a) #t)))))
+         (h2 (make-protocol-host
+              #:backend (list (cons 'open (lambda (s) 'sess-1))
+                              (cons 'live? (lambda (id) #t))
+                              (cons 'usage (lambda (id) unmeasured))
+                              (cons 'prompt (lambda (a b c) 'done))
+                              (cons 'cancel (lambda (a) 'cancelled))
+                              (cons 'close (lambda (a) 'closed))
+                              (cons 'delete (lambda (a) #t))))))
+    (and (equal? (assq-ref (usage h (ensure-session h 'acp "k")) 'output-speed) 42)
+         (not (assq 'output-speed (usage h2 (ensure-session h2 'acp "k")))))))
+
+(check-that "usage answers nothing when the backend carries no usage at all"
+  ;; A deployment with no usage accounting has nothing to sum, and says so rather than
+  ;; answering zeroes that would look like a measurement.
+  (let ((h (make-protocol-host
+            #:backend (list (cons 'open (lambda (s) 'sess-1))
+                            (cons 'live? (lambda (id) #t))
+                            (cons 'prompt (lambda (a b c) 'done))
+                            (cons 'cancel (lambda (a) 'cancelled))
+                            (cons 'close (lambda (a) 'closed))
+                            (cons 'delete (lambda (a) #t))))))
+    (let ((answer (usage h (ensure-session h 'acp "k"))))
+      (or (null? answer) (not answer)))))
+
+;;; ---------------------------------------------------------------------------
+;;; session/queue (protocol.md §Queue)
+;;; ---------------------------------------------------------------------------
+
+(check-that "queue answers the messages waiting, with the mode each was submitted under"
+  ;; protocol.md §Queue: the queue is the loop's state read as it stands — a message leaves
+  ;; the inbox the moment the loop takes it, so this is what is waiting now. The mode travels
+  ;; with the text because `queue` and `steer` do different things when they are taken.
+  (let* ((waiting '((queue . "second thing") (steer . "change of plan")))
+         (h (make-protocol-host
+             #:backend (list (cons 'open (lambda (s) 'sess-1))
+                             (cons 'live? (lambda (id) #t))
+                             (cons 'queue (lambda (id) waiting))
+                             (cons 'prompt (lambda (a b c) 'done))
+                             (cons 'cancel (lambda (a) 'cancelled))
+                             (cons 'close (lambda (a) 'closed))
+                             (cons 'delete (lambda (a) #t))))))
+    (equal? (vector->list (cdr (assq 'items (queue h (ensure-session h 'acp "k")))))
+            waiting)))
+
+(check-that "queue answers an empty list when nothing is waiting, not an error"
+  ;; A session that has never run has no inbox: nothing is waiting because nothing was
+  ;; submitted. An empty list says that; an error would say the session is broken.
+  (let ((h (make-protocol-host
+            #:backend (list (cons 'open (lambda (s) 'sess-1))
+                            (cons 'live? (lambda (id) #t))
+                            (cons 'queue (lambda (id) '()))
+                            (cons 'prompt (lambda (a b c) 'done))
+                            (cons 'cancel (lambda (a) 'cancelled))
+                            (cons 'close (lambda (a) 'closed))
+                            (cons 'delete (lambda (a) #t))))))
+    (equal? (vector->list (cdr (assq 'items (queue h (ensure-session h 'acp "k"))))) '())))
+
+;;; ---------------------------------------------------------------------------
+;;; session/jobs (protocol.md §Jobs)
+;;; ---------------------------------------------------------------------------
+
+(check-that "jobs answers the session's jobs, and nothing else"
+  ;; protocol.md §Jobs: the roster the jobs component holds for this session, read as it
+  ;; stands — the owner is a label on the registry, not an entry in the record. Only the
+  ;; session's own jobs appear; a job with no owner is listed by nobody.
+  (let* ((rows '(((id . 1) (label . "index the repository") (state . running))
+                 ((id . 2) (label . "build") (state . finished) (outcome . returned))))
+         (h (make-protocol-host
+             #:backend (list (cons 'open (lambda (s) 'sess-1))
+                             (cons 'live? (lambda (id) #t))
+                             (cons 'jobs (lambda (id) rows))
+                             (cons 'prompt (lambda (a b c) 'done))
+                             (cons 'cancel (lambda (a) 'cancelled))
+                             (cons 'close (lambda (a) 'closed))
+                             (cons 'delete (lambda (a) #t))))))
+    (equal? (vector->list (cdr (assq 'items (jobs-reading h (ensure-session h 'acp "k")))))
+            rows)))
+
+(check-that "jobs answers an empty list when the session started none, not an error"
+  (let ((h (make-protocol-host
+            #:backend (list (cons 'open (lambda (s) 'sess-1))
+                            (cons 'live? (lambda (id) #t))
+                            (cons 'jobs (lambda (id) '()))
+                            (cons 'prompt (lambda (a b c) 'done))
+                            (cons 'cancel (lambda (a) 'cancelled))
+                            (cons 'close (lambda (a) 'closed))
+                            (cons 'delete (lambda (a) #t))))))
+    (equal? (vector->list (cdr (assq 'items (jobs-reading h (ensure-session h 'acp "k"))))) '())))
+
+(check-that "a job row missing its identity or label is not carried on the wire"
+  ;; protocol.md §Jobs: a row is an identity, a label and a state. A backend that answers
+  ;; something else has not answered a job, and the reading does not pass it on.
+  (let* ((rows '(((id . 1) (label . "good") (state . running))
+                 ((id . 2) (state . running))
+                 ((label . "no id") (state . running))
+                 ((id . 3) (label . "bad state") (state . bogus))))
+         (h (make-protocol-host
+             #:backend (list (cons 'open (lambda (s) 'sess-1))
+                             (cons 'live? (lambda (id) #t))
+                             (cons 'jobs (lambda (id) rows))
+                             (cons 'prompt (lambda (a b c) 'done))
+                             (cons 'cancel (lambda (a) 'cancelled))
+                             (cons 'close (lambda (a) 'closed))
+                             (cons 'delete (lambda (a) #t))))))
+    (equal? (vector->list (cdr (assq 'items (jobs-reading h (ensure-session h 'acp "k")))))
+            '(((id . 1) (label . "good") (state . running))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; config/describe and config/set (protocol.md §Configuration)
@@ -929,26 +1559,182 @@
          (serving (cdr (assq 'serving (cdr svc)))))
     serving))
 
+;;; ---------------------------------------------------------------------------
+;;; The wire writes a number as its digits (protocol.md §Transport)
+;;; ---------------------------------------------------------------------------
+
+(check-that "a fraction on the wire is a number a client can parse"
+  ;; `fraction` is `surface-tokens ÷ window`, which for most readings is a rational: 4/200000
+  ;; is `1/50000` in the reader's own spelling. The wire writes a number as its digits, so a
+  ;; fraction written as a fraction is not a number to a client reading digits — and the
+  ;; interface, which parses the digits, would refuse the whole reading (protocol.md §Context
+  ;; pressure: a figure that cannot be attributed is not shown).
+  (let* ((out (open-output-string))
+         (in (open-input-string
+              (string-append
+               "<hello id=\"20261219_a3f19c2b7c4d8e9f\">"
+               "<protocol>0.0.1</protocol><kind>ui-server</kind>"
+               "<capabilities><item>streaming</item></capabilities></hello>"
+               "<session-new id=\"20261219_a3f19c2b7c4d8e9f\"><session>k</session></session-new>"
+               "<session-pressure id=\"20261219_a3f19c2b7c4d8e9f\"><session>session-1</session></session-pressure>")))
+         (backend (append (make-test-session-backend)
+                          (list (cons 'pressure
+                                      (lambda (id)
+                                        ;; the reading the token meter answers for a small
+                                        ;; surface against a large window: a rational fraction
+                                        '((surface-tokens . 4) (window . 200000)
+                                          (fraction . 1/50000)
+                                          (next-request-estimate . 4)))))))
+         (h (make-protocol-host #:backend backend))
+         (serving (direct-serving-of h in out)))
+    (direct-serve serving in out)
+    (let* ((text (get-output-string out))
+           (m (string-contains text "<fraction>")))
+      (and m
+           (let* ((start (+ m (string-length "<fraction>")))
+                  (end (or (string-index text #\< start) (string-length text)))
+                  (shown (substring text start end)))
+             (and (not (string-contains shown "/"))
+                  (let ((n (string->number shown)))
+                    (and n (exact->inexact n) (< 0 n) (< n 1)))))))))
+
+
 (check-that "the direct wire speaks protocol.md's method names"
   (let* ((out (open-output-string))
          (in (open-input-string
               (string-append
-               "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\","
-               "\"params\":{\"session\":\"client-key\"}}\n"
-               "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/list\","
-               "\"params\":{}}\n")))
+               "<hello id=\"20261219_a3f19c2b7c4d8e9f\">"
+               "<protocol>0.0.1</protocol><kind>ui-server</kind>"
+               "<capabilities><item>streaming</item></capabilities></hello>"
+               "<session-new id=\"20261219_a3f19c2b7c4d8e9f\">"
+               "<session>client-key</session></session-new>"
+               "<session-list id=\"20261219_a3f19c2b7c4d8e9f\"/>")))
          (h (fresh-host))
          (serving (direct-serving-of h in out)))
     (direct-serve serving in out)
     (let ((text (get-output-string out)))
-      (and (if (string-contains text "\"id\":1") #t #f)
-           (if (string-contains text "session-1") #t #f)
-           ;; no error frame for either call
-           (if (string-contains text "\"error\"") #f #t)
+      (and (if (string-contains text "session-1") #t #f)
+           ;; no error element for any call
+           (if (string-contains text "<error") #f #t)
            #t))))
 
 
-(check-that "a text delta is a message update carrying seq and a messageId"
+(check-that "a method before hello is refused"
+  (let* ((out (open-output-string))
+         (in (open-input-string
+              "<session-list id=\"20261219_a3f19c2b7c4d8e9f\"/>"))
+         (h (fresh-host))
+         (serving (direct-serving-of h in out)))
+    (direct-serve serving in out)
+    (let ((text (get-output-string out)))
+      (and (if (string-contains text "failed-precondition") #t #f)
+           #t))))
+
+
+(check-that "an id is <YYYYMMDD>_<16 hex>, and an off-shape id is refused"
+  (let* ((good (new-id))
+         (out (open-output-string))
+         (in (open-input-string
+              (string-append
+               "<hello id=\"20261219_a3f19c2b7c4d8e9f\">"
+               "<protocol>0.0.1</protocol><kind>ui-server</kind>"
+               "<capabilities><item>streaming</item></capabilities></hello>"
+               "<session-list id=\"not-an-id\"/>")))
+         (h (fresh-host))
+         (serving (direct-serving-of h in out)))
+    (and (id-valid? good)
+         (string=? (substring good 8 9) "_")
+         (= (string-length good) 25)
+         (not (id-valid? "not-an-id"))
+         (begin (direct-serve serving in out)
+                (if (string-contains (get-output-string out) "invalid-argument") #t #f)))))
+
+
+(check-that "a capability-refresh is written when the server's set has changed"
+  (let* ((out (open-output-string))
+         (h (fresh-host))
+         (serving (direct-serving-of h (open-input-string "") out)))
+    (direct-write-capability-refresh serving)
+    (let ((text (get-output-string out)))
+      (and (if (string-contains text "<capability-refresh") #t #f)
+           #t))))
+
+
+;; protocol.md §Handshake: a hello carries the program version of the build behind it, and a
+;; field no build supplied is absent — a surface shows the peer did not say, never a version
+;; nobody claimed.
+(define (hello-text)
+  "The text one connection writes when it sends only a hello."
+  (let* ((out (open-output-string))
+         (in (open-input-string
+              (string-append
+               "<hello id=\"20261219_a3f19c2b7c4d8e9f\">"
+               "<protocol>0.0.1</protocol><kind>ui-server</kind>"
+               "<capabilities><item>streaming</item></capabilities></hello>")))
+         (h (fresh-host))
+         (serving (direct-serving-of h in out)))
+    (direct-serve serving in out)
+    (get-output-string out)))
+
+(check-that "a hello states the build's version when the build supplied one"
+  (let ()
+    (setenv "EUTOPIA_RELEASE" "0.5.0")
+    (setenv "EUTOPIA_COMMIT" "a01e030")
+    (setenv "EUTOPIA_DIRTY" "true")
+    (let ((text (hello-text)))
+      (and (if (string-contains text "<release>0.5.0</release>") #t #f)
+           (if (string-contains text "<commit>a01e030</commit>") #t #f)
+           (if (string-contains text "<dirty>true</dirty>") #t #f)))))
+
+(check-that "a hello says nothing about a build that supplied no version"
+  (let ()
+    (for-each unsetenv '("EUTOPIA_RELEASE" "EUTOPIA_COMMIT" "EUTOPIA_DIRTY"))
+    (let ((text (hello-text)))
+      ;; No versions element at all: the absence is the statement, not an empty value.
+      (and (if (string-contains text "<versions>") #f #t)
+           (if (string-contains text "<capabilities>") #t #f)))))
+
+;; protocol.md §Attachments: an attachment travels as chunks on the same stream, base64; a
+;; message carries a reference, not bytes. A fake attachment service stands in here.
+(define (fake-attachment-service)
+  (list 'service
+        (cons 'upload-open (lambda fields
+                             (list (list 'upload-id "up-1") (list 'chunk-size 1024))))
+        (cons 'upload-chunk (lambda fields
+                              (list (list 'index (cadr (assq 'index fields))))))
+        (cons 'upload-status (lambda fields (list (cons 'received '(0 1)))))
+        (cons 'upload-abort (lambda fields #t))
+        (cons 'upload-commit (lambda fields
+                               (list (list 'id "att-1") (list 'media-type "text/plain")
+                                     (list 'bytes 10) (list 'digest "d"))))
+        (cons 'read (lambda fields "helloworld"))))
+
+(check-that "an attachment uploads in chunks and a message carries its reference"
+  (let* ((out (open-output-string))
+         (in (open-input-string
+              (string-append
+               "<hello id=\"20261219_a3f19c2b7c4d8e9f\">"
+               "<protocol>0.0.1</protocol><kind>ui-server</kind>"
+               "<capabilities><item>streaming</item></capabilities></hello>"
+               "<attachment-open id=\"20261219_a3f19c2b7c4d8e9f\">"
+               "<media-type>text/plain</media-type><bytes>10</bytes></attachment-open>"
+               "<attachment-chunk id=\"20261219_a3f19c2b7c4d8e9f\">"
+               "<upload-id>up-1</upload-id><index>0</index>"
+               "<data>aGVsbG8=</data></attachment-chunk>"
+               "<attachment-commit id=\"20261219_a3f19c2b7c4d8e9f\">"
+               "<upload-id>up-1</upload-id><digest>d</digest>"
+               "</attachment-commit>")))
+         (h (fresh-host))
+         (serving (direct-serve (make-direct-serving h in out "test-conn"
+                                                     (fake-attachment-service) #f (make-mutex) (make-mutex))
+                                in out)))
+    (let ((text (get-output-string out)))
+      (and (if (string-contains text "<upload-id>up-1</upload-id>") #t #f)
+           (if (string-contains text "<id>att-1</id>") #t #f)
+           #t))))
+
+
+(check-that "a text delta is a message update carrying seq and a message-id"
   (let* ((out (open-output-string))
          (h (fresh-host))
          (serving (direct-serving-of h (open-input-string "") out))
@@ -956,11 +1742,11 @@
     (notify '(text "Hel"))
     (notify '(text "lo"))
     (let ((text (get-output-string out)))
-      (and (if (string-contains text "\"method\":\"session/update\"") #t #f)
-           (if (string-contains text "\"kind\":\"message\"") #t #f)
-           (if (string-contains text "\"delta\":true") #t #f)
-           (if (string-contains text "\"seq\":1") #t #f)
-           (if (string-contains text "\"seq\":2") #t #f)
+      (and (if (string-contains text "<session-update") #t #f)
+           (if (string-contains text "<kind>message</kind>") #t #f)
+           (if (string-contains text "<delta>true</delta>") #t #f)
+           (if (string-contains text "<seq>1</seq>") #t #f)
+           (if (string-contains text "<seq>2</seq>") #t #f)
            #t))))
 
 

@@ -1,5 +1,10 @@
 name: verify
 
+# Two jobs, one per category, and the two categories mean the same thing in every repository:
+# the documents (and the site a reader gets from them), and the tests. What a repository runs
+# under each is its own `make` targets — `docs` and `test` — so a repository joining the set
+# does not need a third shape invented for it.
+#
 # Two platforms, one environment. GitHub starts the executor image; Forgejo's runner already
 # is one. Nothing here installs a tool — a missing tool goes into `guix.scm`.
 
@@ -17,8 +22,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  check:
-    name: check
+  docs:
+    name: docs
     runs-on: ${{ matrix.runner }}
     container: ${{ matrix.container }}
     timeout-minutes: 30
@@ -32,5 +37,23 @@ jobs:
             container: ""
     steps:
       - uses: actions/checkout@v4
-      - name: Bilingual documents and contracts
-        run: guix shell -D -f guix.scm -- make docs
+      - name: The bilingual documents, and the site a reader gets from them
+        run: guix shell -D -f guix.scm -- make docs site
+
+  test:
+    name: test
+    runs-on: ${{ matrix.runner }}
+    container: ${{ matrix.container }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            container: ghcr.io/zhen-linhuo/reproducible-executors/executor-guixsd:latest
+          - runner: reproducible-guixsd
+            container: ""
+    steps:
+      - uses: actions/checkout@v4
+      - name: The contract suites
+        run: guix shell -D -f guix.scm -- make test
