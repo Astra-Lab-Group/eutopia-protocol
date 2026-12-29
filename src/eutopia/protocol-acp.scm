@@ -23,7 +23,7 @@
             acp-serve-connection))
 
 (define (component-provides) '(eutopia-protocol-acp))
-(define (component-version) "0.6.0")
+(define (component-version) "0.7.0")
 
 (define (acp-adapter-id) 'acp)
 

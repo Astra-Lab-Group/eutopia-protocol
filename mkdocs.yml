@@ -1,6 +1,7 @@
-site_name: eutopia-delegation
-site_description: Handing work to another agent, and knowing which instances exist.
-repo_url: https://github.com/Astra-Lab-Group/eutopia-delegation
+site_name: eutopia-protocol
+site_description: How another party reaches an instance, and what it may ask of it.
+site_url: https://astra-lab-group.github.io/eutopia-protocol/
+repo_url: https://github.com/Astra-Lab-Group/eutopia-protocol
 
 theme:
   name: material
@@ -23,8 +24,6 @@ nav:
       - ACP (中文): reference/acp.zh.md
       - A2A: reference/a2a.md
       - A2A (中文): reference/a2a.zh.md
-      - ACP app: reference/acp-app.md
-      - ACP app (中文): reference/acp-app.zh.md
       - Session ownership: reference/session-ownership.md
       - Session ownership (中文): reference/session-ownership.zh.md
       - Input modes: reference/input-modes.md
