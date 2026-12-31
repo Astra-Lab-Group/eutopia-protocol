@@ -1,0 +1,15 @@
+name: no-ci
+
+# CI is deliberately off on this forge: the release gates run on GitHub and on the
+# build centre (see .github/workflows/verify.yml). This file exists only so that
+# Forgejo reads .forgejo/workflows/ instead of .github/workflows/, which it does
+# in the absence of this directory.
+
+on:
+  workflow_dispatch:
+
+jobs:
+  nothing:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "CI is off on this forge"
