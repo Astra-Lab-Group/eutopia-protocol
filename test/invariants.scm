@@ -1817,5 +1817,41 @@
 
 
 
+
+;;; The wire is UTF-8, and text the harness carries is not ASCII: a message from a Chinese
+;;; reader, an emoji, an accented letter. The document writes them unchanged, and XML's own
+;;; metacharacters are escaped rather than corrupting the document.
+;;;
+;;; A port whose encoding is the locale's (a service manager that passed no LANG leaves a
+;;; process on ANSI_X3.4-1968) turns every character above U+007F into `?` — the text is
+;;; gone before anything reads it back. That is why the entry points set the locale before
+;;; opening a port, and why this assertion names the encoding it writes through.
+(check-that "a document carries non-ASCII text and XML metacharacters unchanged"
+  (let* ((text (string-append "中文测试 café "
+                              (string (integer->char #x1f600))
+                              " <tag> & \"quote\""))
+         (out (open-output-string))
+         (in (open-input-string ""))
+         (h (fresh-host))
+         (serving (direct-serving-of h in out)))
+    ;; The port the document is written to has the locale's encoding: a process on
+    ;; ANSI_X3.4-1968 writes `?` for every character above U+007F.
+    (set-port-encoding! out "UTF-8")
+    (direct-write-update serving 'session-1 (list (cons 'kind 'message)
+                                                  (cons 'role 'user)
+                                                  (cons 'text text)))
+    (let ((written (get-output-string out)))
+      ;; The non-ASCII characters are in the document as they were written — not a run of
+      ;; `?` — and the metacharacters the text carries are escaped rather than breaking the
+      ;; document. (The text itself is not a substring of the document: its `"` is written
+      ;; as `&quot;`, which is what an escaped document is.)
+      (and (if (string-contains written "中文测试") #t #f)
+           (if (string-contains written "café") #t #f)
+           (if (string-contains written (string (integer->char #x1f600))) #t #f)
+           (not (string-contains written "??"))
+           (if (string-contains written "&lt;tag&gt;") #t #f)
+           (if (string-contains written "&amp;") #t #f)
+           (if (string-contains written "&quot;quote&quot;") #t #f)))))
+
 (format #t "~%~a passed, ~a failed~%" passed failed)
 (exit (if (zero? failed) 0 1))
