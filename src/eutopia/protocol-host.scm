@@ -848,13 +848,24 @@ a restart because it is flushed with the mapping."
 (define (rewind h protocol external at text)
   "\"The caller's key now maps to the branch.\" AT is the entry id of the user input being
 acted on, and TEXT is the new input; the branch is where the caller's key now points and the
-old session stays addressable, archived, by the id the answer carries."
+old session stays addressable, archived, by the id the answer carries.
+
+   A caller whose key IS the session's own identifier — the direct wire addresses a session
+   by its own id — keeps naming the branch by the new id it was answered; the old session
+   keeps its identifier and stays in the list, archived."
   (let* ((row (mapping-ref (host-store h) protocol external))
          (previous (and row (mapping-internal row)))
          (id (if (assq 'rewind (host-backend h))
                  ((backend-op h 'rewind) (session-id-value previous) at text)
                  (backend-create! h '())))
-         (created (current-time)))
+         (created (current-time))
+         ;; The old session gets a row under its own identifier below. When the caller's key
+         ;; already IS that identifier, mapping the key to the branch would overwrite that
+         ;; row and the old session would drop out of the list rather than be set aside; the
+         ;; branch is keyed by its own identifier instead, which is what the answer names it.
+         (branch-key (if (and previous (equal? external (session-id-value previous)))
+                         id
+                         external)))
     ;; protocol.md §Fork and rewind: "The old session is archived, not deleted. It stays
     ;; readable and can be found again; the list hides it by default." The caller's key now
     ;; names the branch, so the session the key named before gets a row of its own, under
@@ -868,7 +879,7 @@ old session stays addressable, archived, by the id the answer carries."
                                     (or (and row (mapping-activity row)) created)
                                     (and row (mapping-affiliation row))
                                     #t))))
-    (mapping-set! (host-store h) protocol external
+    (mapping-set! (host-store h) protocol branch-key
                   (make-mapping (make-session-id id (default-model-selection)) created created #f #f))
     (list (cons 'session (make-session-id id (default-model-selection)))
           (cons 'previous previous))))
