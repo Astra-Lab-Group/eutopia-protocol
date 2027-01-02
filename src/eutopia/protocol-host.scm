@@ -46,7 +46,12 @@
 ;;; a backend that kept its sessions elsewhere works unchanged.
 
 (define-record-type <mapping>
-  (make-mapping internal created activity affiliation)
+  ;; protocol.md §Session list: a state is `blank`, `running`, `idle`, or `archived` (a
+  ;; set-aside session). Archived is a fact about the session's place in the list, not about
+  ;; whether its record exists — `session-close` releases the session and keeps the record,
+  ;; so the released session is the archived one. It lives on the mapping row beside the
+  ;; affiliation because the record is never rewritten for it.
+  (make-mapping internal created activity affiliation archived)
   mapping?
   (internal mapping-internal)
   (created  mapping-created)
@@ -55,7 +60,27 @@
   ;; belongs to none. "None is a real affiliation — the session is in the list, ungrouped —
   ;; rather than a missing value a surface has to guess about." The affiliation is the
   ;; caller's act and lives here, not in the session's record.
-  (affiliation mapping-affiliation))
+  (affiliation mapping-affiliation)
+  ;; #t once the session was closed (archived), #f while it is in the default list.
+  (archived mapping-archived))
+
+;; A row in the mapping, with the fields FIELDS names replaced: FIELDS is alternating
+;; keys and values (mapping-with row 'activity (current-time)).
+(define (mapping-with row . fields)
+  (define (get key fallback)
+    (let loop ((f fields))
+      (cond ((or (null? f) (null? (cdr f))) fallback)
+            ((eq? (car f) key) (cadr f))
+            (else (loop (cddr f))))))
+  (make-mapping (get 'internal (mapping-internal row))
+                (get 'created (mapping-created row))
+                (get 'activity (mapping-activity row))
+                (get 'affiliation (mapping-affiliation row))
+                (get 'archived (mapping-archived row))))
+
+(define (mapping-archived? row)
+  "Whether ROW's session is archived (released by session-close, record kept)."
+  (and row (mapping-archived row) #t))
 
 (define (mapping-key protocol external)
   (cons protocol external))
@@ -128,7 +153,10 @@
           (mapping-activity row)
           ;; the affiliation, or #f: a store written before projects existed has no seventh
           ;; column, and a session that belongs to no project is exactly that
-          (mapping-affiliation row))))
+          (mapping-affiliation row)
+          ;; the archived flag, or #f: a store written before archiving existed has no
+          ;; eighth column, and a session that was never closed is exactly that
+          (and (mapping-archived row) #t))))
 
 (define (store-flush! s)
   "Write the table to the store's path, whole: an old file or a new one, never half."
@@ -172,6 +200,9 @@
                         ;; a row written before projects existed has no seventh column:
                         ;; belonging to no project is what an absent one means
                         (affiliation (and (> (length row) 6) (list-ref row 6)))
+                        ;; a row written before archiving existed has no eighth column:
+                        ;; a session never closed is not archived
+                        (archived (and (> (length row) 7) (list-ref row 7) #t))
                         (sid (make-session-id value
                                               (if (pair? sel)
                                                   (make-model-selection (list-ref sel 0)
@@ -179,7 +210,7 @@
                                                                         (list-ref sel 2))
                                                   (default-model-selection)))))
                    (hash-set! (store-hash s) (cons protocol external)
-                              (make-mapping sid created activity affiliation))))
+                              (make-mapping sid created activity affiliation archived))))
                doc)))
           (lambda (k . a) #f))))
     (when (store-path s) (vector-set! s 3 #t))))
@@ -474,7 +505,7 @@ how it is written, and this is the one conversion between the two."
       (let* ((id (backend-create! h '()))
              (created (current-time)))
         (mapping-set! store protocol external
-                      (make-mapping (make-session-id id (default-model-selection)) created created #f)))))))
+                      (make-mapping (make-session-id id (default-model-selection)) created created #f #f)))))))
 
 (define* (ensure-session h protocol external #:optional selection)
   "\"Resumes when the key is mapped, creates otherwise.\" A mapped key whose session is no
@@ -484,16 +515,12 @@ backend says whether that session still exists."
          (row (mapping-ref store protocol external)))
     (cond
      ((and row (backend-live? h (mapping-internal row)))
-      (mapping-set! store protocol external
-                    (make-mapping (mapping-internal row)
-                                  (mapping-created row)
-                                  (current-time)
-                                  (mapping-affiliation row)))
+      (mapping-set! store protocol external (mapping-with row 'activity (current-time)))
       (mapping-internal row))
      (else
       (let* ((id (backend-create! h (or selection '())))
              (created (current-time))
-             (fresh (make-mapping (make-session-id id (default-model-selection)) created created #f)))
+             (fresh (make-mapping (make-session-id id (default-model-selection)) created created #f #f)))
         (mapping-set! store protocol external fresh)
         (mapping-internal fresh))))))
 
@@ -503,7 +530,7 @@ the caller names it by from then on. protocol.md §Session: `session-new` alloca
 identifier; it does not resume one. The mapping keeps its row so the session stays listed."
   (let* ((id (backend-create! h '()))
          (created (current-time))
-         (fresh (make-mapping (make-session-id id (default-model-selection)) created created #f)))
+         (fresh (make-mapping (make-session-id id (default-model-selection)) created created #f #f)))
     (mapping-set! (host-store h) protocol id fresh)
     (mapping-internal fresh)))
 
@@ -613,11 +640,7 @@ identifier; it does not resume one. The mapping keeps its row so the session sta
     (when (and project (not (project-find h project)))
       (error "protocol-host: no project by that identity" project))
     (when row
-      (mapping-set! (host-store h) protocol external
-                    (make-mapping (mapping-internal row)
-                                  (mapping-created row)
-                                  (mapping-activity row)
-                                  project))
+      (mapping-set! (host-store h) protocol external (mapping-with row 'affiliation project))
       'ok)))
 
 (define (host-mapping h protocol external)
@@ -627,11 +650,7 @@ identifier; it does not resume one. The mapping keeps its row so the session sta
 (define (touch! h protocol external)
   (let ((row (mapping-ref (host-store h) protocol external)))
     (when row
-      (mapping-set! (host-store h) protocol external
-                    (make-mapping (mapping-internal row)
-                                  (mapping-created row)
-                                  (current-time)
-                                  (mapping-affiliation row))))))
+      (mapping-set! (host-store h) protocol external (mapping-with row 'activity (current-time))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Session ownership (session-ownership.md)
@@ -757,9 +776,29 @@ answered: a control operation returns a value, never a stream.
             (withdraw-requests! h sid))
           state))))
 
+;; protocol.md §Session list: `archived` is a state of the session in the list — set aside
+;; by session-close, record kept — not a statement that the record is gone. The flag lives
+;; on every mapping row that names this internal id (a session is addressed by the id its
+;; opener was answered, which is the mapping's own key).
+(define (archive-by-id! h sid flag)
+  "Set SID's archived flag to FLAG on every mapping row that names it."
+  (store-load-once! (host-store h))
+  (for-each
+   (lambda (key)
+     (let ((row (hash-ref (store-hash (host-store h)) key)))
+       (when (and row (equal? (session-id-value (mapping-internal row)) sid))
+         (mapping-set! (host-store h) (car key) (cdr key)
+                       (mapping-with row 'archived flag)))))
+   (hash-map->list (lambda (k v) k) (store-hash (host-store h)))))
+
 (define (close-session h session-id)
-  "\"History is kept\" — the mapping is dropped from the live set, the session is closed."
-  ((backend-op h 'close) (session-id-value session-id)))
+  "\"History is kept\" — the session is released and its record stays on disk (protocol.md
+§Session: Close). A closed session is the archived one in the list: the flag is written on
+its mapping row and the backend closes it, and the row can be read back as archived after
+a restart because it is flushed with the mapping."
+  (let ((sid (session-id-value session-id)))
+    (archive-by-id! h sid #t)
+    (catch #t (lambda () ((backend-op h 'close) sid)) (lambda (k . a) 'closed))))
 
 (define (list-sessions h protocol . all)
   "\"The caller's own protocol by default.\" A session summary is a mapping row."
@@ -782,6 +821,10 @@ answered: a control operation returns a value, never a stream.
                                  (if (mapping-affiliation row)
                                      (cons 'project (mapping-affiliation row))
                                      (cons 'project #f))
+                                 ;; protocol.md §Session list: archived is a state of the
+                                 ;; session in the list — set aside by session-close, the
+                                 ;; record kept; the flag is on the mapping row.
+                                 (cons 'archived (and (mapping-archived row) #t))
                                  ;; protocol.md §Session list: the model in force for the
                                  ;; session, or #f when the session has made no choice and
                                  ;; the deployment's default is in force.
@@ -812,8 +855,21 @@ old session stays addressable, archived, by the id the answer carries."
                  ((backend-op h 'rewind) (session-id-value previous) at text)
                  (backend-create! h '())))
          (created (current-time)))
+    ;; protocol.md §Fork and rewind: "The old session is archived, not deleted. It stays
+    ;; readable and can be found again; the list hides it by default." The caller's key now
+    ;; names the branch, so the session the key named before gets a row of its own, under
+    ;; its own identifier, carrying the archived flag — without that row the overwrite below
+    ;; would drop the old session from the list altogether rather than set it aside.
+    (when previous
+      (let ((old-id (session-id-value previous)))
+        (mapping-set! (host-store h) protocol old-id
+                      (make-mapping (make-session-id old-id (default-model-selection))
+                                    (or (and row (mapping-created row)) created)
+                                    (or (and row (mapping-activity row)) created)
+                                    (and row (mapping-affiliation row))
+                                    #t))))
     (mapping-set! (host-store h) protocol external
-                  (make-mapping (make-session-id id (default-model-selection)) created created #f))
+                  (make-mapping (make-session-id id (default-model-selection)) created created #f #f))
     (list (cons 'session (make-session-id id (default-model-selection)))
           (cons 'previous previous))))
 
@@ -830,7 +886,7 @@ the interface opens as a new tab, not a replacement for the current one."
     ;; the branch is a session of its own: a mapping row under its own identifier, so
     ;; session-list names it and a later call addresses it
     (mapping-set! (host-store h) protocol id
-                  (make-mapping (make-session-id id (default-model-selection)) created created #f))
+                  (make-mapping (make-session-id id (default-model-selection)) created created #f #f))
     (list (cons 'session (make-session-id id (default-model-selection)))
           (cons 'previous source))))
 
@@ -1120,11 +1176,9 @@ default is used.
            (when (and row (equal? (session-id-value (mapping-internal row)) value))
              (let ((sid (mapping-internal row)))
                (mapping-set! (host-store h) (car key) (cdr key)
-                             (make-mapping (make-session-id value
-                                                            (make-model-selection provider model effort))
-                                           (mapping-created row)
-                                           (mapping-activity row)
-                                           (mapping-affiliation row)))))))
+                             (mapping-with row
+                                           'internal (make-session-id value
+                                                                      (make-model-selection provider model effort))))))))
        (hash-map->list (lambda (k v) k) (store-hash (host-store h)))))
     'selected))
 
@@ -1164,7 +1218,7 @@ default is used.
 ;;; ---------------------------------------------------------------------------
 
 (define (component-provides) '(eutopia-protocol-host))
-(define (component-version) "0.6.0")
+(define (component-version) "0.6.1")
 
 (define (session-source-of ctx)
   "The sessions source, read from CTX when it is asked for.
