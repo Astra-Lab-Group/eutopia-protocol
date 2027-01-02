@@ -1853,5 +1853,91 @@
            (if (string-contains written "&amp;") #t #f)
            (if (string-contains written "&quot;quote&quot;") #t #f)))))
 
+;;; ---------------------------------------------------------------------------
+;;; session-list states: blank, idle, archived, and the title it derives
+;;; (protocol.md §Session list)
+;;; ---------------------------------------------------------------------------
+
+;; protocol.md §Session list: "state is blank (no content yet), running, or idle; archived
+;; for a set-aside session". `session-state-of` read `(pair? items)` on a vector and called
+;; every session blank; archived was read off "is the session live", which a closed session's
+;; record answers yes to the moment anything resumes it. The state is now read from the
+;; mapping's archived flag (written by session-close) and the history page read as either a
+;; vector or a list.
+(check-that "a session-list state is blank, idle or archived, not always blank"
+  (let* ((page (make-vector 0))   ; the history page the backend answers: empty, then one task
+         (h (make-protocol-host
+             #:backend (list (cons 'open (lambda (s) 'sess-1))
+                             (cons 'live? (lambda (id) #t))
+                             (cons 'history (lambda (sid cursor limit order)
+                                              (list (cons 'items page)
+                                                    (cons 'cursor #f)
+                                                    (cons 'has_more #f))))
+                             (cons 'prompt (lambda (a b c) 'done))
+                             (cons 'cancel (lambda (a) 'cancelled))
+                             (cons 'close (lambda (a) 'closed))
+                             (cons 'delete (lambda (a) #t))
+                             (cons 'select-model (lambda (a b c d) #t)))))
+         (sid (new-session h 'protocol))
+         (entry-of (lambda ()
+                     (car (vector->list
+                           (cdr (assq 'items
+                                      (session-summaries
+                                       h (list-sessions h 'protocol #t))))))))
+         (state-of (lambda () (cdr (assq 'state (entry-of))))))
+    ;; an empty history page (a vector of length zero) is blank, not idle
+    (and (eq? (state-of) 'blank)
+         ;; a page with one user task is idle, and the title is the first few words of it
+         (begin
+           (set! page (vector (list (cons 'seq 1) (cons 'kind "message")
+                                    (cons 'role "user")
+                                    (cons 'text "fix the sidebar so projects show"))))
+           (and (eq? (state-of) 'idle)
+                (equal? (cdr (assq 'title (entry-of)))
+                        "fix the sidebar so projects show")))
+         ;; close-session archives: the state is archived, and the record is kept
+         (begin
+           (set! page (make-vector 0))
+           (close-session h sid)
+           (eq? (state-of) 'archived)))))
+
+;; protocol.md §Fork and rewind: "The old session is archived, not deleted." A rewind maps
+;; the caller's key to the branch and sets the session it named before aside.
+(check-that "a rewind archives the session the key named before"
+  (let* ((n 0)
+         (h (make-protocol-host
+             #:backend (list (cons 'open (lambda (s) (set! n (+ n 1)) (string->symbol (format #f "sess-~a" n))))
+                             (cons 'live? (lambda (id) #t))
+                             (cons 'history (lambda (sid cursor limit order)
+                                              (list (cons 'items
+                                                          (vector (list (cons 'seq 1) (cons 'kind "message")
+                                                                        (cons 'role "user")
+                                                                        (cons 'text "a task"))))
+                                                    (cons 'cursor #f) (cons 'has_more #f))))
+                             (cons 'fork (lambda (id at) 'sess-forked))
+                             (cons 'rewind (lambda (id at text) 'sess-rewound))
+                             (cons 'prompt (lambda (a b c) 'done))
+                             (cons 'cancel (lambda (a) 'cancelled))
+                             (cons 'close (lambda (a) 'closed))
+                             (cons 'delete (lambda (a) #t))
+                             (cons 'select-model (lambda (a b c d) #t)))))
+         (session (ensure-session h 'acp "k"))
+         (states (lambda ()
+                   (map (lambda (entry)
+                          (let ((id (cdr (assq 'id entry))))
+                            (cons (if (session-id? id) (session-id-value id) id)
+                                  (cdr (assq 'state entry)))))
+                        (vector->list (cdr (assq 'items
+                                                 (session-summaries
+                                                  h (list-sessions h 'protocol #t)))))))))
+    (let* ((before (states))
+           (branch (cdr (assq 'session (rewind h 'acp "k" 'entry-2 "new text")))))
+      (let ((after (states)))
+        (and (equal? (cdr (assq (session-id-value session) before)) 'idle)
+             ;; the branch the key named before is set aside: archived
+             (eq? (cdr (assq (session-id-value session) after)) 'archived)
+             ;; the new branch is the one the key names now, and it is not archived
+             (let ((p (assq (session-id-value branch) after))) (and p (eq? (cdr p) 'idle))))))))
+
 (format #t "~%~a passed, ~a failed~%" passed failed)
 (exit (if (zero? failed) 0 1))

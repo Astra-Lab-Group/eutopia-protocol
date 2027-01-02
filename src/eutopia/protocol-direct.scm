@@ -331,23 +331,64 @@
 ;;; the protocol's own summary. protocol.md §Session list: a state is `blank` (no content
 ;;; yet), `running`, `idle`, or `archived` (set aside / not live).
 
+(define (history-items-empty? items)
+  "Whether a history page's ITEMS carry no entry. ITEMS is a vector (protocol-host.scm:
+a list of objects is written as an array only when it is a vector), and a list is the
+empty page's other spelling — the check reads both, not just a pair."
+  (cond ((not items) #t)
+        ((vector? items) (zero? (vector-length items)))
+        ((list? items) (null? items))
+        (else #f)))
+
 (define (session-state-of host sid)
-  "The protocol state of SESSION-ID: running while a turn holds it, blank when its
-   history is empty, idle otherwise; archived when the session is no longer live."
+  "The protocol state of SESSION-ID: archived when it was set aside (the mapping's archived
+   flag, written by session-close), running while a turn holds it, blank when its history is
+   empty, idle otherwise."
   (let* ((key (if (session-id? sid) (session-id-value sid) sid))
-         (live (catch #t (lambda () (and (host-session-live? host sid) #t))
-                      (lambda (k . a) #f))))
-    (if (not live)
-        'archived
-        (let ((held (catch #t (lambda () (host-claim-of host key)) (lambda (k . a) #f))))
-          (if held
-              'running
-              (let* ((page (catch #t (lambda () (history host sid #f 1 'latest))
-                                  (lambda (k . a) #f)))
-                     (items (and page (let ((p (assq 'items page))) (if p (cdr p) '()))))
-                     (empty? (or (not (pair? items))
-                                 (and (vector? items) (zero? (vector-length items))))))
-                (if empty? 'blank 'idle)))))))
+         ;; protocol.md §Session list: archived is the set-aside state, written by
+         ;; session-close on the session's mapping row. It is a fact about the list, not a
+         ;; probe of whether the record is still loadable: a closed session's record stays
+         ;; on disk (protocol.md §Session: Close), so "is it live" would say yes again the
+         ;; moment anything resumed it.
+         (archived (let ((row (catch #t
+                                 (lambda () (find (lambda (r)
+                                                    (let ((i (assq 'internal r)))
+                                                      (and i (session-id? (cdr i))
+                                                           (equal? (session-id-value (cdr i)) key))))
+                                                  (list-sessions host 'protocol #t)))
+                                 (lambda (k . a) #f))))
+                     (and row (let ((p (assq 'archived row))) (and p (cdr p) #t)))))
+         (held (catch #t (lambda () (host-claim-of host key)) (lambda (k . a) #f))))
+    (cond
+     (archived 'archived)
+     (held 'running)
+     (else
+      (let* ((page (catch #t (lambda () (history host sid #f 1 'latest))
+                          (lambda (k . a) #f)))
+             (items (and page (let ((p (assq 'items page))) (if p (cdr p) '())))))
+        (if (history-items-empty? items) 'blank 'idle))))))
+
+(define (first-task-words host sid)
+  "The first few words of SID's first task, or \"\" when its history holds no task yet
+(protocol.md §Session list: a title starts derived from the first task)."
+  (catch #t
+    (lambda ()
+      (let* ((page (history host sid #f 50 'oldest))
+             (items (let ((p (and page (assq 'items page)))) (if p (cdr p) (vector))))
+             (texts (map (lambda (item)
+                           (let ((kind (assq-ref item 'kind))
+                                 (role (assq-ref item 'role))
+                                 (text (assq-ref item 'text)))
+                             (and (equal? kind "message") (equal? role "user")
+                                  (string? text) text)))
+                         (vector->list items)))
+             (first (find (lambda (t) (and t (not (string-null? (string-trim-both t))))) texts)))
+        (if first
+            (let* ((words (string-tokenize first))
+                   (head (take words (min 8 (length words)))))
+              (string-join head " "))
+            "")))
+    (lambda (k . a) "")))
 
 (define (session-summaries host rows)
   "The host's mapping rows as one session-list page: { items, cursor, has_more }."
@@ -366,7 +407,7 @@
                          (list (cons 'id sid)
                                (cons 'state (session-state-of host sid))
                                (cons 'lastActivity activity)
-                               (cons 'title ""))
+                               (cons 'title (first-task-words host sid)))
                          (if project
                              (list (cons 'project (project-row-of host project)))
                              '())
