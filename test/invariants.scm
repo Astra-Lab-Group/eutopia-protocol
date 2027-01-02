@@ -1939,5 +1939,41 @@
              ;; the new branch is the one the key names now, and it is not archived
              (let ((p (assq (session-id-value branch) after))) (and p (eq? (cdr p) 'idle))))))))
 
+;; The direct wire addresses a session by its own identifier, so the caller's key IS the old
+;; session's id: "the caller's key now maps to the branch" and "the old session stays,
+;; archived" name the same key, and mapping the key to the branch overwrote the archived
+;; row — the old session vanished from the list instead of being set aside.
+(check-that "a rewind on the session's own identifier keeps the old session archived"
+  (let* ((n 0)
+         (h (make-protocol-host
+             #:backend (list (cons 'open (lambda (s) (set! n (+ n 1)) (string->symbol (format #f "sess-~a" n))))
+                             (cons 'live? (lambda (id) #t))
+                             (cons 'history (lambda (sid cursor limit order)
+                                              (list (cons 'items (vector)) (cons 'cursor #f)
+                                                    (cons 'has_more #f))))
+                             (cons 'rewind (lambda (id at text) 'sess-branch))
+                             (cons 'prompt (lambda (a b c) 'done))
+                             (cons 'cancel (lambda (a) 'cancelled))
+                             (cons 'close (lambda (a) 'closed))
+                             (cons 'delete (lambda (a) #t))
+                             (cons 'select-model (lambda (a b c d) #t)))))
+         (session (new-session h 'protocol))
+         (states (lambda ()
+                   (map (lambda (entry)
+                          (let ((id (cdr (assq 'id entry))))
+                            (cons (if (session-id? id) (session-id-value id) id)
+                                  (cdr (assq 'state entry)))))
+                        (vector->list (cdr (assq 'items (session-summaries
+                                                         h (list-sessions h 'protocol #t)))))))))
+    (let* ((before (states))
+           (branch (cdr (assq 'session (rewind h 'protocol (session-id-value session)
+                                                'entry-2 "new text")))))
+      (let ((after (states)))
+        ;; a fresh session with an empty history is blank; the old session is archived; the
+        ;; branch is listed under its own identifier, with its own (empty) history
+        (and (equal? (cdr (assq (session-id-value session) before)) 'blank)
+             (eq? (cdr (assq (session-id-value session) after)) 'archived)
+             (let ((p (assq (session-id-value branch) after))) (and p (eq? (cdr p) 'blank))))))))
+
 (format #t "~%~a passed, ~a failed~%" passed failed)
 (exit (if (zero? failed) 0 1))
